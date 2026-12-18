@@ -1,0 +1,51 @@
+"""Typed environment configuration using pydantic-settings (SecretStr protected).
+
+Follows the same Month 2 security boundary as Repo 1:
+- API keys are wrapped in `SecretStr` so they never appear in logs or tracebacks.
+- `.env` loading is disabled automatically when `RAG_ENVIRONMENT=production`.
+"""
+
+from __future__ import annotations
+
+import os
+from enum import StrEnum
+
+from pydantic import AliasChoices, Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Environment(StrEnum):
+    """Runtime deployment environment."""
+
+    LOCAL = "local"
+    STAGING = "staging"
+    PRODUCTION = "production"
+
+
+def _resolve_env_file() -> str | None:
+    """Disable local .env loading in production so secrets come from IAM/Vault."""
+    if os.getenv("RAG_ENVIRONMENT", "local").lower() == Environment.PRODUCTION:
+        return None
+    return ".env"
+
+
+class RagSettings(BaseSettings):
+    """Validated runtime settings for parsing, embeddings, and retrieval."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="RAG_",
+        env_file=_resolve_env_file(),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    environment: Environment = Environment.LOCAL
+    gemini_api_key: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("RAG_GEMINI_API_KEY", "GEMINI_API_KEY"),
+    )
+    gemini_api_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    embedding_model: str = "gemini-embedding-001"
+    embedding_dimensions: int = Field(default=768, ge=64, le=3072)
+    embedding_batch_size: int = Field(default=50, ge=1, le=100)
+    http_timeout_seconds: float = Field(default=30.0, gt=0.0, le=120.0)

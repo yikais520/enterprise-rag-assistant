@@ -1,0 +1,66 @@
+[project]
+name = "enterprise-rag-assistant"
+version = "0.1.0"
+description = "Grounded enterprise document & data assistant: layout-aware parsing, chunking trade-offs, hybrid retrieval, read-only SQL agent, and MCP server."
+readme = "README.md"
+authors = [
+    { name = "kks", email = "leosun080520@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "httpx>=0.28.1",
+    "pdfplumber>=0.11.6",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.3",
+    "pypdf>=5.4.0",
+    "reportlab>=4.3.1",
+    "tenacity>=9.2.1",
+]
+
+[project.scripts]
+rag-benchmark = "enterprise_rag_assistant.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "respx>=0.23.1",
+    "ruff>=0.17.6",
+]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 88
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "F",    # pyflakes
+    "I",    # isort
+    "B",    # flake8-bugbear
+    "UP",   # pyupgrade
+    "T20",  # flake8-print (use structured logging instead of print)
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Generated Markdown table rows cannot be wrapped to 88 chars without breaking syntax.
+"src/enterprise_rag_assistant/corpus_generator.py" = ["E501"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+files = ["src"]
+
+[[tool.mypy.overrides]]
+module = ["reportlab.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
