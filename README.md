@@ -86,7 +86,7 @@ uv sync
 uv run rag-benchmark --show-transitions
 
 # Optional: run with live Google Gemini Embeddings (free tier)
-cp .env.example .env   # then set RAG_GEMINI_API_KEY in .env
+# Set RAG_GEMINI_API_KEY in a local .env file (gitignored), then run:
 uv run rag-benchmark --live-gemini --show-transitions
 
 # Quality checks (mirrors GitHub Actions CI)
