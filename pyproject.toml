@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = ">=3.14"
 dependencies = [
+    "fastembed>=0.6.0",
     "httpx>=0.28.1",
     "pdfplumber>=0.11.6",
     "pgvector>=0.5.1",

@@ -48,6 +48,8 @@ class RagSettings(BaseSettings):
     embedding_model: str = "gemini-embedding-001"
     embedding_dimensions: int = Field(default=768, ge=64, le=3072)
     embedding_batch_size: int = Field(default=50, ge=1, le=100)
+    reranker_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
+    reranker_batch_size: int = Field(default=32, ge=1, le=128)
     http_timeout_seconds: float = Field(default=30.0, gt=0.0, le=120.0)
     database_url: SecretStr | None = Field(
         default=None,
