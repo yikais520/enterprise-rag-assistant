@@ -1,6 +1,9 @@
 """Enterprise RAG Assistant: parsing, chunking, hybrid retrieval, and MCP."""
 
 from enterprise_rag_assistant.models import (
+    AgentResponse,
+    AgentStepTrace,
+    AgentStopReason,
     ChunkingStrategy,
     ChunkMetadata,
     DocumentChunk,
@@ -17,10 +20,18 @@ from enterprise_rag_assistant.models import (
     RetrievedChunk,
     SearchFilters,
     SearchQuery,
+    SqlQueryResult,
+    SqlValidationResult,
     StageScores,
+    ToolCallRequest,
+    ToolDefinition,
+    ToolExecutionResult,
 )
 
 __all__ = [
+    "AgentResponse",
+    "AgentStepTrace",
+    "AgentStopReason",
     "ChunkMetadata",
     "ChunkingStrategy",
     "DocumentChunk",
@@ -37,5 +48,10 @@ __all__ = [
     "RetrievedChunk",
     "SearchFilters",
     "SearchQuery",
+    "SqlQueryResult",
+    "SqlValidationResult",
     "StageScores",
+    "ToolCallRequest",
+    "ToolDefinition",
+    "ToolExecutionResult",
 ]

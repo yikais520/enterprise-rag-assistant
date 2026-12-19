@@ -9,6 +9,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
+from enterprise_rag_assistant.agent import BoundedEnterpriseAgent
 from enterprise_rag_assistant.benchmark import (
     format_benchmark_markdown,
     run_benchmark_suite,
@@ -25,6 +26,11 @@ from enterprise_rag_assistant.embeddings import (
     Embedder,
     GeminiEmbedder,
     LocalLexicalEmbedder,
+)
+from enterprise_rag_assistant.llm import (
+    GeminiToolLLM,
+    OfflineRuleAgentLLM,
+    ToolCallingLLM,
 )
 from enterprise_rag_assistant.models import (
     RetrievalMethod,
@@ -45,6 +51,11 @@ from enterprise_rag_assistant.retrieval_eval import (
     format_rank_diagnostics,
     ingest_corpus,
     run_retrieval_eval,
+)
+from enterprise_rag_assistant.sql_engine import (
+    PostgresWarehouseExecutor,
+    SQLiteWarehouseExecutor,
+    WarehouseExecutor,
 )
 from enterprise_rag_assistant.store import (
     ChunkStore,
@@ -411,6 +422,174 @@ def search_main(argv: Sequence[str] | None = None) -> int:
             f"   stages: {trace}\n"
             f"   text:   {preview}...\n\n"
         )
+    return 0
+
+
+def _resolve_llm(
+    *, live_gemini: bool, settings: RagSettings
+) -> ToolCallingLLM | None:
+    if not live_gemini:
+        return OfflineRuleAgentLLM()
+    if settings.gemini_api_key is None or not (
+        settings.gemini_api_key.get_secret_value().strip()
+    ):
+        logger.error("RAG_GEMINI_API_KEY is required when --live-gemini is set.")
+        return None
+    return GeminiToolLLM(
+        api_key=settings.gemini_api_key,
+        model=settings.llm_model,
+        temperature=settings.llm_temperature,
+        base_url=settings.gemini_api_base_url,
+        timeout_seconds=settings.http_timeout_seconds,
+    )
+
+
+@contextmanager
+def _open_warehouse(
+    *, use_postgres: bool, settings: RagSettings
+) -> Iterator[WarehouseExecutor | None]:
+    if not use_postgres:
+        sqlite_wh = SQLiteWarehouseExecutor(max_rows=settings.sql_max_rows)
+        try:
+            yield sqlite_wh
+        finally:
+            sqlite_wh.close()
+        return
+
+    if settings.database_url is None or not (
+        settings.database_url.get_secret_value().strip()
+    ):
+        logger.error("RAG_DATABASE_URL is required when --postgres is set.")
+        yield None
+        return
+
+    with PostgresWarehouseExecutor(
+        settings.database_url.get_secret_value(),
+        max_rows=settings.sql_max_rows,
+        statement_timeout_ms=settings.sql_statement_timeout_ms,
+        min_size=settings.db_pool_min_size,
+        max_size=settings.db_pool_max_size,
+    ) as pg_wh:
+        pg_wh.initialize_and_seed()
+        yield pg_wh
+
+
+def build_agent_parser() -> argparse.ArgumentParser:
+    """Construct the Week 11 `rag-agent` bounded tool-calling CLI parser."""
+    parser = argparse.ArgumentParser(
+        prog="rag-agent",
+        description=(
+            "Run the Week 11 bounded tool-calling agent combining Hybrid+Rerank "
+            "policy RAG with safe read-only analytical warehouse SQL."
+        ),
+    )
+    parser.add_argument("question", help="Analytical or policy question to answer.")
+    parser.add_argument(
+        "--raw-dir",
+        type=Path,
+        default=DEFAULT_RAW_DIR,
+        help="Directory containing (or to generate) raw corpus files.",
+    )
+    parser.add_argument(
+        "--regenerate",
+        action="store_true",
+        help="Regenerate raw corpus files before indexing.",
+    )
+    parser.add_argument(
+        "--max-iterations",
+        type=int,
+        default=5,
+        help="Hard cap on agent reasoning/tool iterations (default: 5).",
+    )
+    parser.add_argument(
+        "--max-tool-calls",
+        type=int,
+        default=8,
+        help="Hard cap on total tool calls per question (default: 8).",
+    )
+    parser.add_argument(
+        "--live-gemini",
+        action="store_true",
+        help="Use live Gemini tool-calling LLM + Gemini embeddings.",
+    )
+    parser.add_argument(
+        "--live-reranker",
+        action="store_true",
+        help="Use local ONNX cross-encoder reranker via fastembed.",
+    )
+    parser.add_argument(
+        "--postgres",
+        action="store_true",
+        help="Use live PostgreSQL for both pgvector chunks & read-only SQL warehouse.",
+    )
+    parser.add_argument(
+        "--show-trace",
+        action="store_true",
+        help="Print every iteration's tool calls, arguments, and statuses.",
+    )
+    return parser
+
+
+def agent_main(argv: Sequence[str] | None = None) -> int:
+    """Run the Week 11 bounded tool-calling agent CLI (`rag-agent`)."""
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
+    args = build_agent_parser().parse_args(argv)
+    pdf_path, md_path = _ensure_corpus(args.raw_dir, regenerate=args.regenerate)
+
+    settings = RagSettings()
+    embedder = _resolve_embedder(live_gemini=args.live_gemini, settings=settings)
+    llm = _resolve_llm(live_gemini=args.live_gemini, settings=settings)
+    if embedder is None or llm is None:
+        return 2
+    reranker = _resolve_reranker(live_reranker=args.live_reranker, settings=settings)
+
+    with (
+        _open_store(use_pgvector=args.postgres, settings=settings) as store,
+        _open_warehouse(use_postgres=args.postgres, settings=settings) as warehouse,
+    ):
+        if store is None or warehouse is None:
+            return 2
+        if not args.postgres or store.count() == 0:
+            ingest_corpus(pdf_path, md_path, embedder=embedder, store=store)
+        retrievers = build_retrieval_suite(store, embedder=embedder, reranker=reranker)
+        agent = BoundedEnterpriseAgent(
+            llm=llm,
+            retriever=retrievers[RetrievalMethod.HYBRID_RERANK],
+            warehouse=warehouse,
+            max_iterations=args.max_iterations,
+            max_tool_calls=args.max_tool_calls,
+        )
+        response = agent.run(args.question)
+
+    sys.stdout.write(
+        f"\nModel: {response.model_name} | Stop: {response.stop_reason.value} | "
+        f"Fallback: {response.fallback_used} | Iterations: {response.iterations} | "
+        f"Tool Calls: {response.tool_calls_count} | "
+        f"Latency: {response.total_latency_ms:.1f} ms\n\n"
+    )
+    sys.stdout.write(response.answer + "\n")
+
+    if response.citations:
+        sys.stdout.write("\nCitations:\n")
+        for citation in response.citations:
+            sys.stdout.write(f"  - {citation}\n")
+    if response.sql_queries_executed:
+        sys.stdout.write("\nRead-Only SQL Executed:\n")
+        for sql in response.sql_queries_executed:
+            sys.stdout.write(f"  - {sql}\n")
+    if args.show_trace:
+        sys.stdout.write("\nAgent Execution Trace:\n")
+        for step in response.trace:
+            calls_desc = ", ".join(
+                f"{c.tool_name}({c.arguments})" for c in step.tool_calls
+            )
+            results_desc = ", ".join(
+                f"{r.tool_name}:{'OK' if r.ok else 'ERR'}" for r in step.tool_results
+            )
+            sys.stdout.write(
+                f"  [iter {step.iteration}] calls=[{calls_desc}] "
+                f"results=[{results_desc}]\n"
+            )
     return 0
 
 

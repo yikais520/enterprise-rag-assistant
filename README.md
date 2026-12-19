@@ -2,6 +2,8 @@
 
 Grounded enterprise document and data assistant (**Repo 2** — Months 3–4 of the AI Engineer / Forward Deployed Engineer roadmap). Sits downstream of [api-ingestion-service](../api-ingestion-service) to combine messy corporate policy PDFs/Markdown with live warehouse subscriber metrics—returning **cited, auditable answers**.
 
+> **Interactive End-to-End Architecture Diagram:** Open [`docs/architecture.html`](docs/architecture.html) in any browser (`open docs/architecture.html` on macOS, 100% offline/self-contained) for an interactive stage-by-stage walkthrough of ingestion, hybrid retrieval, SQL guardrails, live execution trace, and empirical benchmarks.
+
 ---
 
 ## Week 9 Architecture: Document Parsing & Chunking Trade-offs
@@ -142,11 +144,58 @@ Evaluated **before touching any LLM generation prompts** across **16 fact-anchor
 
 ---
 
+## Week 11 Architecture: Bounded Tool-Calling Agent & Read-Only SQL
+
+```mermaid
+flowchart LR
+    Q["User Question\n(Policy + Warehouse Analytics)"]
+    Agent["BoundedEnterpriseAgent\n(agent.py)\nmax_iterations=5 · max_tool_calls=8\nduplicate-call loop guard\ndeterministic fallbacks"]
+    LLM["ToolCallingLLM Protocol\n(llm.py)\nGeminiToolLLM (gemini-3.5-flash-lite,\nthoughtSignature-aware) /\nOfflineRuleAgentLLM (CI)"]
+
+    subgraph Tools["Strict JSON-Schema Tool Registry"]
+        T1["search_policy_docs\n(Week 10 HybridRerankRetriever)"]
+        T2["list_warehouse_schema\n(Allowlisted table/column catalog)"]
+        T3["query_warehouse_sql\n(sqlglot AST validator +\nSQLite / Postgres READ ONLY)"]
+    end
+
+    Out["AgentResponse\n(grounded answer, exact citations,\nexecuted SQL audit log, trace,\nstop_reason, fallback_used)"]
+
+    Q --> Agent
+    Agent <--> LLM
+    Agent --> T1
+    Agent --> T2
+    Agent --> T3
+    Agent --> Out
+```
+
+### Defense-in-Depth Control Loop & SQL Guardrails
+
+| Boundary | Enforcement Mechanism | What It Prevents |
+| :--- | :--- | :--- |
+| **AST SQL Parsing (`sql_engine.py`)** | `sqlglot` walks the entire AST (including CTEs) before execution | `DROP`, `DELETE`, `UPDATE`, `INSERT`, `TRUNCATE`, `ALTER`, multi-statement `;` stacking, writable CTEs, `SELECT ... INTO` |
+| **Table & Function Allowlists** | Only `churn_runs`, `scored_accounts`, `dead_letter_records`; blocks `pg_catalog`, `information_schema`, `document_chunks`, `pg_sleep`, `pg_read_file`, `dblink` | Unauthorized system-catalog enumeration, DoS sleeps, or cross-table data exfiltration |
+| **Row & Time Bounds** | Auto-injects/clamps `LIMIT <= 50`; Postgres runs `SET TRANSACTION READ ONLY` + `statement_timeout = 3000ms`; SQLite locks `PRAGMA query_only = ON` | Context-window blowups, runaway queries, or DB writes even if a validation bug occurred |
+| **Bounded Agent Control Loop (`agent.py`)** | `max_iterations=5`, `max_tool_calls=8`, canonical duplicate-call loop detector, Pydantic v2 tool argument validation | Infinite tool loops, hallucinated tool arguments, and uncapped token spend |
+| **Deterministic Fallbacks** | Structured `AgentStopReason` (`max_iterations_reached`, `loop_detected_fallback`, `llm_error_fallback`) degrading cleanly to cited retrieval + collected SQL rows | Silent crashes or empty answers during LLM 429/5xx outages or budget exhaustion |
+
+### Live End-to-End Verification Notes (`rag-agent --live-gemini --live-reranker --postgres`)
+
+Verified live against **PostgreSQL 17 + `pgvector`**, **`gemini-embedding-001`**, **ONNX `Xenova/ms-marco-MiniLM-L-6-v2`**, and **`gemini-3.5-flash-lite`**:
+- **Multi-tool execution in 3 iterations (`4.6s`, `stop_reason=completed`):** Called `search_policy_docs` + `list_warehouse_schema` in parallel (Iter 1), ran an AST-validated `SELECT` filtering `scored_accounts` on the latest `run_id` in the West region + targeted matrix lookup (Iter 2), and synthesized an account-by-account decision table catching `ACCT-1002`'s 45-day prior-credit disqualification (`90-day lookback` exception in Section 1.2) with exact citations.
+- **Real production edge cases caught during live testing:**
+  1. Preserved Gemini 3.x `thoughtSignature` and `functionCall.id` round-tripping across multi-turn tool calls (preventing Turn 2 HTTP 400 errors).
+  2. Verified `LLM_ERROR_FALLBACK` and `MAX_ITERATIONS_REACHED` deterministic fallbacks in live runs before tightening tool-economy instructions.
+
+---
+
 ## Quickstart
 
 ```bash
 # Install dependencies
 uv sync
+
+# Open interactive end-to-end architecture diagram (100% offline, zero dependencies)
+open docs/architecture.html
 
 # Week 9: Parsing & chunking benchmark (offline, zero API keys required)
 uv run rag-benchmark --show-transitions
@@ -157,16 +206,17 @@ uv run rag-eval --show-diagnostics
 # Week 10: Ad-hoc cited retrieval query with stage-score diagnostics
 uv run rag-search "RC-TRADE-VAL manager audit rule" --source-file billing_escalation_sop.md
 
-# Optional: Run live with Gemini Embeddings + local ONNX cross-encoder reranker
-# (Set RAG_GEMINI_API_KEY in a local gitignored .env file)
-uv run rag-eval --live-gemini --live-reranker --show-diagnostics
+# Week 11: Bounded tool-calling agent (offline deterministic CI mode)
+uv run rag-agent "Which Platinum accounts in the West region are HIGH churn risk?" --show-trace
 
-# Optional: Run against local PostgreSQL + pgvector (port 5433)
+# Optional: Run live with Gemini Embeddings + Gemini 3.5 Tool Calling + ONNX Reranker + Postgres
+# (Set RAG_GEMINI_API_KEY in a local gitignored .env file)
 docker compose up -d
 RAG_DATABASE_URL="postgresql://rag:localragpassword@127.0.0.1:5433/rag_db" \
   uv run pytest -m integration -v
 RAG_DATABASE_URL="postgresql://rag:localragpassword@127.0.0.1:5433/rag_db" \
-  uv run rag-eval --pgvector --live-gemini --live-reranker --show-diagnostics
+  uv run rag-agent "Which Platinum or Gold accounts in the West region are flagged HIGH churn risk in the latest run? Check Q4 eligibility exceptions." \
+  --live-gemini --live-reranker --postgres --show-trace
 
 # Quality checks (mirrors GitHub Actions CI)
 uv run ruff check src tests
@@ -179,5 +229,5 @@ uv run pytest -v
 ## Roadmap
 - [x] **Week 9:** Document parsing (naive vs. layout-aware), chunking trade-offs (recursive, layout-aware, semantic), citation contracts, benchmark CLI, tests & CI.
 - [x] **Week 10:** Hybrid retrieval (BM25 + dense `pgvector` HNSW/GIN), local ONNX cross-encoder reranking, pre-prompt retrieval evaluation harness (`Hit@k`, `Recall@k`, `Precision@k`, `MRR`, `NDCG@k`), and `rag-eval` / `rag-search` CLIs.
-- [ ] **Week 11:** Structured tool calling and bounded read-only SQL agent.
+- [x] **Week 11:** Structured tool calling (`GeminiToolLLM` + `OfflineRuleAgentLLM`), bounded agent control loop (`max_iterations`, loop detection, deterministic fallbacks), AST-validated read-only SQL engine (`sqlglot` + SQLite/Postgres), `rag-agent` CLI, and interactive end-to-end architecture visual ([`docs/architecture.html`](docs/architecture.html)).
 - [ ] **Week 12:** Custom Model Context Protocol (MCP) server.
