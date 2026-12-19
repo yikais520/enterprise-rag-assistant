@@ -22,6 +22,8 @@ dependencies = [
 
 [project.scripts]
 rag-benchmark = "enterprise_rag_assistant.cli:main"
+rag-eval = "enterprise_rag_assistant.cli:eval_main"
+rag-search = "enterprise_rag_assistant.cli:search_main"
 
 [build-system]
 requires = ["uv_build>=0.13.9,<0.14.0"]
