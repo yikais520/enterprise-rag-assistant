@@ -2,8 +2,6 @@
 
 Grounded enterprise document and data assistant (**Repo 2** — Months 3–4 of the AI Engineer / Forward Deployed Engineer roadmap). Sits downstream of [api-ingestion-service](../api-ingestion-service) to combine messy corporate policy PDFs/Markdown with live warehouse subscriber metrics—returning **cited, auditable answers**.
 
-> **Interactive End-to-End Architecture Diagram:** Open [`docs/architecture.html`](docs/architecture.html) in any browser (`open docs/architecture.html` on macOS, 100% offline/self-contained) for an interactive stage-by-stage walkthrough of ingestion, hybrid retrieval, SQL guardrails, live execution trace, and empirical benchmarks.
-
 ---
 
 ## Week 9 Architecture: Document Parsing & Chunking Trade-offs
@@ -188,14 +186,66 @@ Verified live against **PostgreSQL 17 + `pgvector`**, **`gemini-embedding-001`**
 
 ---
 
+## Week 12 Architecture: Custom Model Context Protocol (MCP) Server
+
+```mermaid
+flowchart LR
+    subgraph Clients["MCP-Compatible Hosts"]
+        CD["Claude Desktop / Cursor /\nVS Code / Antigravity / MCP Client"]
+    end
+
+    subgraph Server["Custom MCP 2.x Server (mcp_server.py · rag-mcp)"]
+        TR["JSON-RPC 2.0 Transport\n(stdio / streamable-http;\nstderr-only logging)"]
+        Tools["4 Read-Only Annotated Tools\n• search_policy_docs\n• list_warehouse_schema\n• query_warehouse_sql\n• ask_enterprise_assistant"]
+        Res["3 Read-Only JSON Resources\n• enterprise://warehouse/schema\n• enterprise://warehouse/latest-churn-summary\n• enterprise://corpus/manifest"]
+        Prm["2 Parameterized Prompts\n• triage_high_churn_region\n• investigate_dead_letters"]
+    end
+
+    subgraph Backends["Grounded Enterprise Engines"]
+        RAG["Week 10 HybridRerankRetriever\n(BM25 + pgvector -> ONNX Rerank)"]
+        SQL["Week 11 WarehouseExecutor\n(sqlglot AST + READ ONLY lock)"]
+        AG["Week 11 BoundedEnterpriseAgent\n(citations + SQL audit trace)"]
+    end
+
+    CD <--> TR
+    TR --> Tools
+    TR --> Res
+    TR --> Prm
+    Tools --> RAG
+    Tools --> SQL
+    Tools --> AG
+    Res --> SQL
+```
+
+### Exposed MCP Primitives (`mcp==2.4.0` · `MCPServer`)
+
+| Primitive | Name / URI | Purpose & Guardrail |
+| :--- | :--- | :--- |
+| **Tool** | `search_policy_docs` | Two-stage Hybrid RRF + Cross-Encoder retrieval returning exact `[file, p. X, Section]` citations & `StageScores` (`read_only_hint=True`). |
+| **Tool** | `list_warehouse_schema` | Exposes allowlisted Repo 1 analytical tables (`churn_runs`, `scored_accounts`, `dead_letter_records`) and eligibility semantics. |
+| **Tool** | `query_warehouse_sql` | Runs `sqlglot` AST-validated read-only SQL (`LIMIT <= 50`, DB read-only lock); returns structured `{ok: false}` on blocked writes. |
+| **Tool** | `ask_enterprise_assistant` | Executes the Week 11 bounded agent loop end-to-end and returns grounded answer, citations, SQL audit log, and `stop_reason`. |
+| **Resource** | `enterprise://warehouse/schema` | Read-only JSON catalog of allowlisted warehouse tables & column descriptions. |
+| **Resource** | `enterprise://warehouse/latest-churn-summary` | Live read-only KPI snapshot of the latest `churn_runs` batch, regional HIGH-risk revenue at risk, and pending DLQ count. |
+| **Resource** | `enterprise://corpus/manifest` | Indexed policy document counts, chunk counts, table chunk counts, and active backend metadata. |
+| **Prompt** | `triage_high_churn_region` | Parameterized workflow (`region`, `plan_tier`) guiding MCP hosts to join live SQL rows with Q4 retention policy exceptions. |
+| **Prompt** | `investigate_dead_letters` | Parameterized workflow (`status`) pairing quarantined `dead_letter_records` with the SOP `/v1/dead-letters` recovery runbook. |
+
+### Connecting Any MCP Host (`uv run rag-mcp --print-client-config`)
+
+Generate a ready-to-paste `mcpServers` config snippet for Claude Desktop, Cursor, or Antigravity:
+
+```bash
+uv run rag-mcp --print-client-config --live-gemini --live-reranker --postgres
+```
+
+---
+
 ## Quickstart
 
 ```bash
 # Install dependencies
 uv sync
-
-# Open interactive end-to-end architecture diagram (100% offline, zero dependencies)
-open docs/architecture.html
 
 # Week 9: Parsing & chunking benchmark (offline, zero API keys required)
 uv run rag-benchmark --show-transitions
@@ -208,6 +258,10 @@ uv run rag-search "RC-TRADE-VAL manager audit rule" --source-file billing_escala
 
 # Week 11: Bounded tool-calling agent (offline deterministic CI mode)
 uv run rag-agent "Which Platinum accounts in the West region are HIGH churn risk?" --show-trace
+
+# Week 12: Custom MCP server over stdio (offline default, or add --live-gemini --live-reranker --postgres)
+uv run rag-mcp
+uv run rag-mcp --print-client-config
 
 # Optional: Run live with Gemini Embeddings + Gemini 3.5 Tool Calling + ONNX Reranker + Postgres
 # (Set RAG_GEMINI_API_KEY in a local gitignored .env file)
@@ -229,5 +283,5 @@ uv run pytest -v
 ## Roadmap
 - [x] **Week 9:** Document parsing (naive vs. layout-aware), chunking trade-offs (recursive, layout-aware, semantic), citation contracts, benchmark CLI, tests & CI.
 - [x] **Week 10:** Hybrid retrieval (BM25 + dense `pgvector` HNSW/GIN), local ONNX cross-encoder reranking, pre-prompt retrieval evaluation harness (`Hit@k`, `Recall@k`, `Precision@k`, `MRR`, `NDCG@k`), and `rag-eval` / `rag-search` CLIs.
-- [x] **Week 11:** Structured tool calling (`GeminiToolLLM` + `OfflineRuleAgentLLM`), bounded agent control loop (`max_iterations`, loop detection, deterministic fallbacks), AST-validated read-only SQL engine (`sqlglot` + SQLite/Postgres), `rag-agent` CLI, and interactive end-to-end architecture visual ([`docs/architecture.html`](docs/architecture.html)).
-- [ ] **Week 12:** Custom Model Context Protocol (MCP) server.
+- [x] **Week 11:** Structured tool calling (`GeminiToolLLM` + `OfflineRuleAgentLLM`), bounded agent control loop (`max_iterations`, loop detection, deterministic fallbacks), AST-validated read-only SQL engine (`sqlglot` + SQLite/Postgres), and `rag-agent` CLI.
+- [x] **Week 12:** Custom Model Context Protocol (MCP 2.x) server (`mcp_server.py`, `rag-mcp`) exposing 4 read-only annotated tools, 3 JSON resources, and 2 operational prompts over `stdio` / `streamable-http` with protocol & subprocess tests (**Month 3 Repo 2 Milestone Complete**).
