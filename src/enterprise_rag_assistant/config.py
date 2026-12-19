@@ -50,6 +50,12 @@ class RagSettings(BaseSettings):
     embedding_batch_size: int = Field(default=50, ge=1, le=100)
     reranker_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
     reranker_batch_size: int = Field(default=32, ge=1, le=128)
+    llm_model: str = "gemini-3.5-flash-lite"
+    llm_temperature: float = Field(default=0.0, ge=0.0, le=1.0)
+    agent_max_iterations: int = Field(default=5, ge=1, le=12)
+    agent_max_tool_calls: int = Field(default=8, ge=1, le=20)
+    sql_max_rows: int = Field(default=50, ge=1, le=500)
+    sql_statement_timeout_ms: int = Field(default=3000, ge=250, le=30000)
     http_timeout_seconds: float = Field(default=30.0, gt=0.0, le=120.0)
     database_url: SecretStr | None = Field(
         default=None,

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 from enum import StrEnum
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -358,3 +359,101 @@ class RetrievalBenchmarkSummary(BaseModel):
     mrr: float = Field(..., ge=0.0, le=1.0)
     mean_ndcg_at_k: float = Field(..., ge=0.0, le=1.0)
     avg_latency_ms: float = Field(..., ge=0.0)
+
+
+class AgentStopReason(StrEnum):
+    """Deterministic termination cause for a bounded agent execution loop."""
+
+    COMPLETED = "completed"
+    MAX_ITERATIONS_REACHED = "max_iterations_reached"
+    MAX_TOOL_CALLS_REACHED = "max_tool_calls_reached"
+    LOOP_DETECTED_FALLBACK = "loop_detected_fallback"
+    LLM_ERROR_FALLBACK = "llm_error_fallback"
+
+
+class ToolDefinition(BaseModel):
+    """Strict JSON-schema tool declaration exposed to a tool-calling LLM."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str = Field(..., min_length=1)
+    description: str = Field(..., min_length=1)
+    parameters_schema: dict[str, Any]
+
+
+class ToolCallRequest(BaseModel):
+    """A single structured tool invocation requested by the LLM."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    call_id: str = Field(..., min_length=1)
+    tool_name: str = Field(..., min_length=1)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    thought_signature: str | None = None
+
+
+class ToolExecutionResult(BaseModel):
+    """Auditable outcome of executing one tool call inside the control loop."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    call_id: str = Field(..., min_length=1)
+    tool_name: str = Field(..., min_length=1)
+    ok: bool
+    output: dict[str, Any] = Field(default_factory=dict)
+    error: str | None = None
+    latency_ms: float = Field(default=0.0, ge=0.0)
+
+
+class SqlValidationResult(BaseModel):
+    """Validated, read-only SQL query produced by AST safety inspection."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    original_sql: str = Field(..., min_length=1)
+    sanitized_sql: str = Field(..., min_length=1)
+    referenced_tables: tuple[str, ...] = ()
+    limit_applied: int = Field(..., ge=1)
+
+
+class SqlQueryResult(BaseModel):
+    """Bounded tabular rows returned by a safe read-only warehouse query."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    executed_sql: str = Field(..., min_length=1)
+    columns: tuple[str, ...] = ()
+    rows: tuple[dict[str, Any], ...] = ()
+    row_count: int = Field(default=0, ge=0)
+    truncated: bool = False
+    latency_ms: float = Field(default=0.0, ge=0.0)
+
+
+class AgentStepTrace(BaseModel):
+    """One iteration of the bounded agent control loop for observability & audits."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    iteration: int = Field(..., ge=1)
+    thought: str | None = None
+    tool_calls: tuple[ToolCallRequest, ...] = ()
+    tool_results: tuple[ToolExecutionResult, ...] = ()
+    assistant_message: str | None = None
+
+
+class AgentResponse(BaseModel):
+    """Final grounded answer returned by the Week 11 tool-calling agent."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    question: str = Field(..., min_length=1)
+    answer: str = Field(..., min_length=1)
+    stop_reason: AgentStopReason
+    fallback_used: bool = False
+    iterations: int = Field(..., ge=0)
+    tool_calls_count: int = Field(..., ge=0)
+    citations: tuple[str, ...] = ()
+    sql_queries_executed: tuple[str, ...] = ()
+    trace: tuple[AgentStepTrace, ...] = ()
+    model_name: str = Field(..., min_length=1)
+    total_latency_ms: float = Field(default=0.0, ge=0.0)
