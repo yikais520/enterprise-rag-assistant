@@ -2,8 +2,6 @@
 
 Grounded enterprise document and data assistant (**Repo 2** — Months 3–4 of the AI Engineer / Forward Deployed Engineer roadmap). Sits downstream of [api-ingestion-service](../api-ingestion-service) to combine messy corporate policy PDFs/Markdown with live warehouse subscriber metrics—returning **cited, auditable answers**.
 
-> **Interactive End-to-End Architecture Diagram:** Open [`docs/architecture.html`](docs/architecture.html) in any browser (`open docs/architecture.html` on macOS, 100% offline/self-contained) for an interactive stage-by-stage walkthrough of ingestion, hybrid retrieval, SQL guardrails, live execution trace, and empirical benchmarks.
-
 ---
 
 ## Week 9 Architecture: Document Parsing & Chunking Trade-offs
@@ -249,9 +247,6 @@ uv run rag-mcp --print-client-config --live-gemini --live-reranker --postgres
 # Install dependencies
 uv sync
 
-# Open interactive end-to-end architecture diagram (100% offline, zero dependencies)
-open docs/architecture.html
-
 # Week 9: Parsing & chunking benchmark (offline, zero API keys required)
 uv run rag-benchmark --show-transitions
 
@@ -288,5 +283,5 @@ uv run pytest -v
 ## Roadmap
 - [x] **Week 9:** Document parsing (naive vs. layout-aware), chunking trade-offs (recursive, layout-aware, semantic), citation contracts, benchmark CLI, tests & CI.
 - [x] **Week 10:** Hybrid retrieval (BM25 + dense `pgvector` HNSW/GIN), local ONNX cross-encoder reranking, pre-prompt retrieval evaluation harness (`Hit@k`, `Recall@k`, `Precision@k`, `MRR`, `NDCG@k`), and `rag-eval` / `rag-search` CLIs.
-- [x] **Week 11:** Structured tool calling (`GeminiToolLLM` + `OfflineRuleAgentLLM`), bounded agent control loop (`max_iterations`, loop detection, deterministic fallbacks), AST-validated read-only SQL engine (`sqlglot` + SQLite/Postgres), `rag-agent` CLI, and interactive end-to-end architecture visual ([`docs/architecture.html`](docs/architecture.html)).
+- [x] **Week 11:** Structured tool calling (`GeminiToolLLM` + `OfflineRuleAgentLLM`), bounded agent control loop (`max_iterations`, loop detection, deterministic fallbacks), AST-validated read-only SQL engine (`sqlglot` + SQLite/Postgres), and `rag-agent` CLI.
 - [x] **Week 12:** Custom Model Context Protocol (MCP 2.x) server (`mcp_server.py`, `rag-mcp`) exposing 4 read-only annotated tools, 3 JSON resources, and 2 operational prompts over `stdio` / `streamable-http` with protocol & subprocess tests (**Month 3 Repo 2 Milestone Complete**).
