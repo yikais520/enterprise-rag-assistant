@@ -434,16 +434,17 @@
   <div class="container">
     <header>
       <div class="title-group">
-        <h1>Enterprise RAG &amp; Bounded SQL Agent — End-to-End Architecture</h1>
+        <h1>Enterprise RAG, SQL Agent &amp; MCP Server — End-to-End Architecture</h1>
         <p>
-          Grounded telecom retention &amp; billing triage system combining messy policy PDFs/Markdown
-          with live warehouse churn telemetry—returning cited, auditable answers with hard safety guardrails.
+          Month 3 Milestone Deliverable (Weeks 9–12): Grounded telecom retention &amp; billing triage platform
+          combining layout-aware RAG, AST-validated read-only warehouse SQL, bounded tool calling, and a custom MCP 2.x server.
         </p>
         <div class="badge-row">
           <span class="metric-pill"><span class="dot dot-blue"></span>100% Intact Tables (Week 9)</span>
           <span class="metric-pill"><span class="dot dot-indigo"></span>100% Hit@3 · 0.969 MRR · 0.977 NDCG@3 (Week 10)</span>
           <span class="metric-pill"><span class="dot dot-emerald"></span>sqlglot AST + Read-Only SQL (Week 11)</span>
-          <span class="metric-pill"><span class="dot dot-amber"></span>59 Automated Tests · mypy --strict</span>
+          <span class="metric-pill"><span class="dot dot-rose"></span>MCP 2.x Server · 4 Tools · 3 Resources · 2 Prompts (Week 12)</span>
+          <span class="metric-pill"><span class="dot dot-amber"></span>62 Automated Tests · mypy --strict</span>
         </div>
       </div>
 
@@ -526,24 +527,24 @@
           </div>
         </div>
 
-        <!-- LANE B: ONLINE QUERY, RETRIEVAL & BOUNDED AGENT -->
+        <!-- LANE B: ONLINE QUERY, RETRIEVAL, BOUNDED AGENT & MCP SERVER -->
         <div class="lane">
           <div class="lane-header">
-            <div class="lane-label"><span class="dot dot-emerald"></span>Lane B · Online Question Answering, Hybrid Retrieval &amp; Bounded Agent Loop (Weeks 10–11)</div>
-            <div class="lane-sub">User Question &rarr; Tools &amp; Guardrails &rarr; END: Cited AgentResponse</div>
+            <div class="lane-label"><span class="dot dot-emerald"></span>Lane B · Online Question Answering, Bounded Agent &amp; Custom MCP Server (Weeks 10–12)</div>
+            <div class="lane-sub">CLI / MCP Clients &rarr; Agent &amp; MCP Server &rarr; END: Cited Responses</div>
           </div>
 
           <div class="flow-row-5">
             <button class="node" data-stage="query">
               <div>
                 <div class="node-top">
-                  <span class="step-tag tag-amber">05 · ENTRY</span>
-                  <span style="font-size:0.72rem;color:var(--muted)">CLI / API</span>
+                  <span class="step-tag tag-rose">05 · WEEK 12</span>
+                  <span style="font-size:0.72rem;color:var(--muted)">CLI + MCP</span>
                 </div>
-                <h3>User Question</h3>
-                <p>Natural-language policy or cross-source analytical question via <code>rag-agent</code> or <code>rag-search</code>.</p>
+                <h3>CLI &amp; Custom MCP Server</h3>
+                <p>Exposes 4 read-only Tools, 3 JSON Resources &amp; 2 Prompts over <code>stdio</code> / <code>streamable-http</code> (<code>rag-mcp</code>) plus <code>rag-agent</code>.</p>
               </div>
-              <span class="node-file">cli.py · models.py</span>
+              <span class="node-file">mcp_server.py · cli.py</span>
             </button>
 
             <div class="arrow">&rarr;</div>
@@ -864,19 +865,23 @@ Returned 3 rows:
         ]
       },
       query: {
-        tag: "05 · ENTRY",
-        title: "Typed Entry Points & Request Validation",
-        summary: "Every query enters through strict Pydantic v2 contracts and clean CLI entry points covering benchmarking, retrieval evaluation, ad-hoc search, and agentic Q&A.",
+        tag: "05 · WEEK 12 (MCP + CLI)",
+        title: "Custom Model Context Protocol (MCP 2.x) Server & Typed CLIs",
+        summary: "Exposes the entire RAG + read-only SQL + bounded agent platform to any MCP-compatible host (Claude Desktop, Cursor, VS Code, Antigravity) over JSON-RPC 2.0 (stdio or streamable-http), alongside standalone CLIs.",
         code: [
-          "<code>cli.py</code>: <code>rag-benchmark</code> (Week 9), <code>rag-eval</code> &amp; <code>rag-search</code> (Week 10), and <code>rag-agent</code> (Week 11).",
-          "<code>models.py</code>: <code>SearchQuery</code> (validates <code>candidate_k &ge; top_k</code>), <code>SearchFilters</code> (page bounds, source files, tables, sections)."
+          "<code>mcp_server.py</code>: official <code>mcp==2.4.0</code> <code>MCPServer</code> exposing 4 annotated read-only Tools (<code>search_policy_docs</code>, <code>list_warehouse_schema</code>, <code>query_warehouse_sql</code>, <code>ask_enterprise_assistant</code>).",
+          "3 JSON MCP Resources: <code>enterprise://warehouse/schema</code>, <code>enterprise://warehouse/latest-churn-summary</code>, <code>enterprise://corpus/manifest</code>.",
+          "2 parameterized MCP Prompts: <code>triage_high_churn_region</code> and <code>investigate_dead_letters</code>.",
+          "<code>cli.py</code>: <code>rag-mcp</code> (with <code>--print-client-config</code>), <code>rag-agent</code>, <code>rag-eval</code>, <code>rag-search</code>, <code>rag-benchmark</code>."
         ],
         guardrails: [
-          "<code>ConfigDict(frozen=True, extra='forbid')</code> catches schema drift and typos immediately at boundaries.",
-          "Supports seamless switching between offline CI mode, <code>--live-gemini</code>, <code>--live-reranker</code>, and <code>--postgres</code>."
+          "Strict <code>stdio</code> hygiene: zero logs written to <code>stdout</code> (all logging routed to <code>stderr</code>, HF progress bars disabled) so JSON-RPC 2.0 framing never corrupts.",
+          "Every tool carries official MCP <code>ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)</code>.",
+          "Thread-safe SQLite lock (<code>check_same_thread=False</code> + <code>threading.Lock</code>) handles MCP's async worker-thread dispatch cleanly; Postgres uses a thread-safe <code>ConnectionPool</code>."
         ],
         talking: [
-          "Separating <code>rag-eval</code> (pre-prompt retrieval metrics) from <code>rag-agent</code> (end-to-end tool loop) lets us diagnose retrieval failures independently from LLM reasoning errors."
+          "Implementing all 3 MCP primitives (Tools, Resources, Prompts) and verifying real <code>stdio</code> subprocess JSON-RPC 2.0 round-trips in CI proves production MCP fluency—not just a toy wrapper.",
+          "Catching SQLite's thread-affinity failure under MCP's async threadpool dispatch is a textbook systems debugging story."
         ]
       },
       agent: {
