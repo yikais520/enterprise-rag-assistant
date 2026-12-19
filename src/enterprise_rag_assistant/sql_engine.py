@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import threading
 import time
 from importlib.resources import files
 from typing import Any, Protocol
@@ -535,7 +536,9 @@ class SQLiteWarehouseExecutor:
     ) -> None:
         self._allowed_tables = allowed_tables
         self._max_rows = max_rows
-        self._conn = sqlite3.connect(":memory:")
+        # MCP/async runtimes dispatch sync tools on worker threads; guard with a lock.
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(":memory:", check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._seed()
         # Engine-level read-only lock: even a bug in validation cannot mutate rows
@@ -619,9 +622,10 @@ class SQLiteWarehouseExecutor:
             read_dialect="postgres",
             target_dialect="sqlite",
         )
-        cur = self._conn.execute(validation.sanitized_sql)
-        columns = tuple(desc[0] for desc in (cur.description or ()))
-        raw_rows = cur.fetchmany(self._max_rows + 1)
+        with self._lock:
+            cur = self._conn.execute(validation.sanitized_sql)
+            columns = tuple(desc[0] for desc in (cur.description or ()))
+            raw_rows = cur.fetchmany(self._max_rows + 1)
         truncated = len(raw_rows) > self._max_rows
         rows = tuple(dict(r) for r in raw_rows[: self._max_rows])
         elapsed_ms = (time.perf_counter() - started) * 1000.0

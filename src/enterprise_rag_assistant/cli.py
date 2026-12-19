@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
+import os
 import sys
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -31,6 +33,10 @@ from enterprise_rag_assistant.llm import (
     GeminiToolLLM,
     OfflineRuleAgentLLM,
     ToolCallingLLM,
+)
+from enterprise_rag_assistant.mcp_server import (
+    build_mcp_client_config,
+    build_mcp_server,
 )
 from enterprise_rag_assistant.models import (
     RetrievalMethod,
@@ -590,6 +596,121 @@ def agent_main(argv: Sequence[str] | None = None) -> int:
                 f"  [iter {step.iteration}] calls=[{calls_desc}] "
                 f"results=[{results_desc}]\n"
             )
+    return 0
+
+
+def build_mcp_parser() -> argparse.ArgumentParser:
+    """Construct the Week 12 `rag-mcp` Model Context Protocol server CLI parser."""
+    parser = argparse.ArgumentParser(
+        prog="rag-mcp",
+        description=(
+            "Run the Enterprise RAG & Read-Only SQL Model Context Protocol (MCP) "
+            "server over stdio or streamable-http."
+        ),
+    )
+    parser.add_argument(
+        "--transport",
+        choices=["stdio", "streamable-http"],
+        default="stdio",
+        help="MCP transport protocol (default: stdio for desktop/IDE clients).",
+    )
+    parser.add_argument(
+        "--raw-dir",
+        type=Path,
+        default=DEFAULT_RAW_DIR,
+        help="Directory containing (or to generate) raw corpus files.",
+    )
+    parser.add_argument(
+        "--regenerate",
+        action="store_true",
+        help="Regenerate raw corpus files before indexing.",
+    )
+    parser.add_argument(
+        "--live-gemini",
+        action="store_true",
+        help="Use live Gemini embeddings + Gemini tool-calling LLM.",
+    )
+    parser.add_argument(
+        "--live-reranker",
+        action="store_true",
+        help="Use local ONNX cross-encoder reranker via fastembed.",
+    )
+    parser.add_argument(
+        "--postgres",
+        action="store_true",
+        help="Use live PostgreSQL for pgvector chunks & read-only SQL warehouse.",
+    )
+    parser.add_argument(
+        "--print-client-config",
+        action="store_true",
+        help=(
+            "Print a ready-to-paste `mcpServers` JSON snippet for Claude Desktop, "
+            "Cursor, or other MCP hosts and exit."
+        ),
+    )
+    return parser
+
+
+def mcp_main(argv: Sequence[str] | None = None) -> int:
+    """Run the Week 12 custom MCP server CLI (`rag-mcp`)."""
+    # Keep MCP stdio framing clean: logs -> stderr, silence download progress bars.
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    logging.basicConfig(
+        level=logging.WARNING,
+        format="%(levelname)s %(message)s",
+        stream=sys.stderr,
+    )
+    args = build_mcp_parser().parse_args(argv)
+
+    if args.print_client_config:
+        config_snippet = build_mcp_client_config(
+            project_dir=Path.cwd(),
+            live_gemini=args.live_gemini,
+            live_reranker=args.live_reranker,
+            postgres=args.postgres,
+        )
+        sys.stdout.write(json.dumps(config_snippet, indent=2) + "\n")
+        return 0
+
+    pdf_path, md_path = _ensure_corpus(args.raw_dir, regenerate=args.regenerate)
+
+    settings = RagSettings()
+    embedder = _resolve_embedder(live_gemini=args.live_gemini, settings=settings)
+    llm = _resolve_llm(live_gemini=args.live_gemini, settings=settings)
+    if embedder is None or llm is None:
+        return 2
+    reranker = _resolve_reranker(live_reranker=args.live_reranker, settings=settings)
+
+    with (
+        _open_store(use_pgvector=args.postgres, settings=settings) as store,
+        _open_warehouse(use_postgres=args.postgres, settings=settings) as warehouse,
+    ):
+        if store is None or warehouse is None:
+            return 2
+        if not args.postgres or store.count() == 0:
+            chunks = ingest_corpus(pdf_path, md_path, embedder=embedder, store=store)
+        else:
+            chunks = [item.chunk for item in store.list_chunks()]
+
+        retrievers = build_retrieval_suite(store, embedder=embedder, reranker=reranker)
+        retriever = retrievers[RetrievalMethod.HYBRID_RERANK]
+        agent = BoundedEnterpriseAgent(
+            llm=llm,
+            retriever=retriever,
+            warehouse=warehouse,
+            max_iterations=settings.agent_max_iterations,
+            max_tool_calls=settings.agent_max_tool_calls,
+        )
+        server = build_mcp_server(
+            retriever=retriever,
+            warehouse=warehouse,
+            agent=agent,
+            corpus_chunks=chunks,
+            embedder_name=embedder.model_name,
+            reranker_name=reranker.model_name,
+            store_backend=type(store).__name__,
+        )
+        server.run(transport=args.transport)
     return 0
 
 
