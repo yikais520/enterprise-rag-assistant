@@ -10,6 +10,8 @@ requires-python = ">=3.14"
 dependencies = [
     "httpx>=0.28.1",
     "pdfplumber>=0.11.6",
+    "pgvector>=0.5.1",
+    "psycopg[binary,pool]>=3.3.9",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.3",
     "pypdf>=5.4.0",
@@ -64,3 +66,6 @@ ignore_missing_imports = true
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "integration: tests requiring a live PostgreSQL + pgvector database (RAG_DATABASE_URL)",
+]

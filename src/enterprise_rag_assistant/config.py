@@ -49,3 +49,9 @@ class RagSettings(BaseSettings):
     embedding_dimensions: int = Field(default=768, ge=64, le=3072)
     embedding_batch_size: int = Field(default=50, ge=1, le=100)
     http_timeout_seconds: float = Field(default=30.0, gt=0.0, le=120.0)
+    database_url: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("RAG_DATABASE_URL", "DATABASE_URL"),
+    )
+    db_pool_min_size: int = Field(default=1, ge=1, le=10)
+    db_pool_max_size: int = Field(default=5, ge=1, le=20)
