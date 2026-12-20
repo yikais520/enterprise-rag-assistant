@@ -1,0 +1,14 @@
+{
+  "version": "1.0.0",
+  "description": "Week 13 stratified Golden Evaluation Dataset for Enterprise RAG Assistant covering Q4 Retention Policy Playbook (DOC-RET-2026-Q4), Billing Escalation SOP (SOP-OPS-412), and the telecom analytical warehouse (churn_runs, scored_accounts, dead_letter_records).",
+  "created_at": "2026-12-20",
+  "corpus_files": [
+    "q4_retention_policy_playbook.pdf",
+    "billing_escalation_sop.md"
+  ],
+  "warehouse_tables": [
+    "churn_runs",
+    "scored_accounts",
+    "dead_letter_records"
+  ]
+}

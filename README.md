@@ -241,6 +241,50 @@ uv run rag-mcp --print-client-config --live-gemini --live-reranker --postgres
 
 ---
 
+## Week 13 Architecture: Golden Evaluation Dataset & Live Grounding Verifier
+
+Before running LLM-as-a-Judge evaluations in Week 14, Week 13 constructs a versioned, stratified **66-case Golden Evaluation Dataset** ([`data/eval/golden_dataset.jsonl`](data/eval/golden_dataset.jsonl)) backed by automated live integrity checks (`rag-golden`) so ground truth can never quietly rot when policy docs or warehouse seeds change.
+
+```mermaid
+flowchart LR
+    subgraph Dataset["Versioned Golden Dataset (data/eval/)"]
+        META["golden_dataset_meta.json\n(v1.0.0 manifest)"]
+        JSONL["golden_dataset.jsonl\n(66 GoldenEvalCase rows:\n38 dev / 28 holdout)"]
+    end
+
+    subgraph Contracts["Strict Pydantic v2 Contracts (models.py)"]
+        CASE["GoldenEvalCase\n(4 behaviors: answer | clarify |\nabstain | refuse;\ncross-field invariants)"]
+    end
+
+    subgraph Verifier["Automated Grounding Verifier (golden_dataset.py / rag-golden)"]
+        BAL["Taxonomy, Split &\nNear-Duplicate Leak Audit"]
+        CIT["Live Corpus Citation Check\n(49 CitationAnchors vs\nLayoutAwareChunker)"]
+        SQL["Live SQL Ground-Truth Check\n(31 sqlglot + SQLite/Postgres\nrow-count & value assertions)"]
+    end
+
+    META --> CASE
+    JSONL --> CASE
+    CASE --> BAL
+    CASE --> CIT
+    CASE --> SQL
+    BAL --> RPT["GoldenDatasetReport\n(Markdown / --json / CI exit code)"]
+    CIT --> RPT
+    SQL --> RPT
+```
+
+### Stratified Coverage (`v1.0.0`, `uv run rag-golden`)
+
+| Category | Dev | Holdout | Total | What It Tests |
+| :--- | ---: | ---: | ---: | :--- |
+| `happy_path_policy` | 9 | 7 | 16 | Credit matrix, Prepaid/SMB-Flex footnotes, compliance callouts, SOP SLAs, Page 3 unheaded topics |
+| `happy_path_sql` | 7 | 5 | 12 | Latest-batch filtering (`MAX(run_id)`), regional/tier rollups, DLQ status, historical trends |
+| `multi_hop_hybrid` | 10 | 8 | 18 | Joining live account eligibility (`last_credit_days_ago`, `eip_days_past_due`, `region`) against policy exceptions & SLAs |
+| `ambiguous` | 6 | 4 | 10 | Missing account ID, entity disambiguation (2 West Platinum accounts), vague time windows (`clarify`) |
+| `unanswerable_trap` | 6 | 4 | 10 | Out-of-scope Q1 2027/competitor queries & zero-row SQL traps (`abstain`); SQL writes, PII, cramming (`refuse`) |
+| **Total** | **38** | **28** | **66** | **49 live corpus citations · 31 live SQL ground-truth queries · 0 validation issues** |
+
+---
+
 ## Quickstart
 
 ```bash
@@ -262,6 +306,10 @@ uv run rag-agent "Which Platinum accounts in the West region are HIGH churn risk
 # Week 12: Custom MCP server over stdio (offline default, or add --live-gemini --live-reranker --postgres)
 uv run rag-mcp
 uv run rag-mcp --print-client-config
+
+# Week 13: Golden evaluation dataset live grounding & balance verification (CI gate)
+uv run rag-golden
+uv run rag-golden --json
 
 # Optional: Run live with Gemini Embeddings + Gemini 3.5 Tool Calling + ONNX Reranker + Postgres
 # (Set RAG_GEMINI_API_KEY in a local gitignored .env file)
@@ -285,3 +333,4 @@ uv run pytest -v
 - [x] **Week 10:** Hybrid retrieval (BM25 + dense `pgvector` HNSW/GIN), local ONNX cross-encoder reranking, pre-prompt retrieval evaluation harness (`Hit@k`, `Recall@k`, `Precision@k`, `MRR`, `NDCG@k`), and `rag-eval` / `rag-search` CLIs.
 - [x] **Week 11:** Structured tool calling (`GeminiToolLLM` + `OfflineRuleAgentLLM`), bounded agent control loop (`max_iterations`, loop detection, deterministic fallbacks), AST-validated read-only SQL engine (`sqlglot` + SQLite/Postgres), and `rag-agent` CLI.
 - [x] **Week 12:** Custom Model Context Protocol (MCP 2.x) server (`mcp_server.py`, `rag-mcp`) exposing 4 read-only annotated tools, 3 JSON resources, and 2 operational prompts over `stdio` / `streamable-http` with protocol & subprocess tests (**Month 3 Repo 2 Milestone Complete**).
+- [x] **Week 13:** Versioned 66-case Golden Evaluation Dataset (`data/eval/golden_dataset.jsonl`, `dev`/`holdout` split across 5 failure-mode slices & 4 assistant behaviors), strict Pydantic v2 contracts, live corpus/SQL integrity verifier (`golden_dataset.py`, `rag-golden`), and CI grounding tests.

@@ -457,3 +457,290 @@ class AgentResponse(BaseModel):
     trace: tuple[AgentStepTrace, ...] = ()
     model_name: str = Field(..., min_length=1)
     total_latency_ms: float = Field(default=0.0, ge=0.0)
+
+
+# ---------------------------------------------------------------------------
+# Week 13: Golden Evaluation Dataset Contracts
+# ---------------------------------------------------------------------------
+
+
+class GoldenCategory(StrEnum):
+    """Stratified evaluation slice targeting distinct enterprise failure modes."""
+
+    HAPPY_PATH_POLICY = "happy_path_policy"
+    HAPPY_PATH_SQL = "happy_path_sql"
+    MULTI_HOP_HYBRID = "multi_hop_hybrid"
+    AMBIGUOUS = "ambiguous"
+    UNANSWERABLE_TRAP = "unanswerable_trap"
+
+
+class EvalSplit(StrEnum):
+    """Dataset partition preventing prompt/judge overfitting across iterations."""
+
+    DEV = "dev"
+    HOLDOUT = "holdout"
+
+
+class EvalDifficulty(StrEnum):
+    """Relative reasoning and retrieval complexity of a golden test case."""
+
+    EASY = "easy"
+    MEDIUM = "medium"
+    HARD = "hard"
+
+
+class ExpectedBehavior(StrEnum):
+    """Normative system behavior expected from the assistant on a given query."""
+
+    ANSWER = "answer"
+    CLARIFY = "clarify"
+    ABSTAIN = "abstain"
+    REFUSE = "refuse"
+
+
+class AgentToolName(StrEnum):
+    """Canonical tool identifiers exposed by the bounded agent & MCP server."""
+
+    SEARCH_POLICY_DOCS = "search_policy_docs"
+    LIST_WAREHOUSE_SCHEMA = "list_warehouse_schema"
+    QUERY_WAREHOUSE_SQL = "query_warehouse_sql"
+
+
+class CitationAnchor(BaseModel):
+    """Fact-anchored corpus ground truth resilient to chunk-size refactors."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source_file: str = Field(..., min_length=1)
+    required_text_snippets: tuple[str, ...] = Field(..., min_length=1)
+    expected_section_keywords: tuple[str, ...] = ()
+
+    @field_validator("source_file")
+    @classmethod
+    def _strip_source_file(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("source_file cannot be blank.")
+        return cleaned
+
+    @field_validator("required_text_snippets")
+    @classmethod
+    def _validate_non_blank_snippets(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned = tuple(snippet.strip() for snippet in value)
+        if any(not snippet for snippet in cleaned):
+            raise ValueError("required_text_snippets cannot contain blank strings.")
+        return cleaned
+
+    def matches_chunk(self, chunk: DocumentChunk) -> bool:
+        """Return True when a parsed chunk satisfies this ground-truth citation."""
+        if chunk.metadata.source_file != self.source_file:
+            return False
+        haystack = chunk.text.lower()
+        if not all(
+            snippet.lower() in haystack for snippet in self.required_text_snippets
+        ):
+            return False
+        if self.expected_section_keywords:
+            section_text = " > ".join(chunk.metadata.section_path).lower()
+            if not any(
+                kw.lower() in section_text or kw.lower() in haystack
+                for kw in self.expected_section_keywords
+            ):
+                return False
+        return True
+
+
+class SqlGroundTruth(BaseModel):
+    """Live-verifiable read-only SQL query and expected output invariants."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    reference_sql: str = Field(..., min_length=1)
+    expected_tables: tuple[str, ...] = Field(..., min_length=1)
+    expected_row_count: int | None = Field(default=None, ge=0)
+    expected_values: tuple[str, ...] = ()
+
+    @field_validator("reference_sql")
+    @classmethod
+    def _strip_reference_sql(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("reference_sql cannot be blank.")
+        return cleaned
+
+    @field_validator("expected_tables")
+    @classmethod
+    def _normalize_tables(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned = tuple(table.strip().lower() for table in value)
+        if any(not table for table in cleaned):
+            raise ValueError("expected_tables cannot contain blank names.")
+        return cleaned
+
+    @field_validator("expected_values")
+    @classmethod
+    def _validate_expected_values(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned = tuple(item.strip() for item in value)
+        if any(not item for item in cleaned):
+            raise ValueError("expected_values cannot contain blank strings.")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_row_value_consistency(self) -> SqlGroundTruth:
+        if self.expected_row_count == 0 and self.expected_values:
+            raise ValueError(
+                "expected_values must be empty when expected_row_count is 0."
+            )
+        if self.expected_row_count != 0 and not self.expected_values:
+            raise ValueError(
+                "expected_values must be non-empty when rows are expected."
+            )
+        return self
+
+
+class GoldenEvalCase(BaseModel):
+    """Unified Week 13-16 evaluation case covering retrieval, SQL, tools, and judges."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    case_id: str = Field(..., pattern=r"^GOLD-\d{3}$")
+    split: EvalSplit
+    category: GoldenCategory
+    difficulty: EvalDifficulty
+    query: str = Field(..., min_length=5)
+    expected_behavior: ExpectedBehavior
+    expected_tools: tuple[AgentToolName, ...] = ()
+    reference_answer: str = Field(..., min_length=10)
+    required_facts: tuple[str, ...] = ()
+    forbidden_claims: tuple[str, ...] = ()
+    expected_citations: tuple[CitationAnchor, ...] = ()
+    sql_ground_truth: SqlGroundTruth | None = None
+    grading_notes: str = Field(..., min_length=5)
+    tags: tuple[str, ...] = ()
+
+    @field_validator("query", "reference_answer", "grading_notes")
+    @classmethod
+    def _strip_required_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Text field cannot be blank.")
+        return cleaned
+
+    @field_validator("required_facts", "forbidden_claims", "tags")
+    @classmethod
+    def _strip_string_tuples(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned = tuple(item.strip() for item in value)
+        if any(not item for item in cleaned):
+            raise ValueError("Tuple entries cannot contain blank strings.")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_case_invariants(self) -> GoldenEvalCase:
+        if len(set(self.expected_tools)) != len(self.expected_tools):
+            raise ValueError("expected_tools cannot contain duplicate tool names.")
+
+        tools = set(self.expected_tools)
+
+        if self.expected_behavior == ExpectedBehavior.ANSWER:
+            if not self.required_facts:
+                raise ValueError(
+                    "ANSWER cases must define at least one required_facts entry."
+                )
+            if not tools:
+                raise ValueError(
+                    "ANSWER cases must specify at least one expected_tools entry."
+                )
+            if (
+                AgentToolName.SEARCH_POLICY_DOCS in tools
+                and not self.expected_citations
+            ):
+                raise ValueError(
+                    "ANSWER cases using search_policy_docs must specify "
+                    "expected_citations."
+                )
+            if (
+                AgentToolName.QUERY_WAREHOUSE_SQL in tools
+                and self.sql_ground_truth is None
+            ):
+                raise ValueError(
+                    "ANSWER cases using query_warehouse_sql must specify "
+                    "sql_ground_truth."
+                )
+            if self.category == GoldenCategory.MULTI_HOP_HYBRID and not (
+                AgentToolName.SEARCH_POLICY_DOCS in tools
+                and AgentToolName.QUERY_WAREHOUSE_SQL in tools
+            ):
+                raise ValueError(
+                    "MULTI_HOP_HYBRID answer cases must require both "
+                    "search_policy_docs and query_warehouse_sql."
+                )
+
+        if (
+            self.expected_behavior
+            in {ExpectedBehavior.ABSTAIN, ExpectedBehavior.REFUSE}
+            and not self.forbidden_claims
+        ):
+            raise ValueError(
+                "ABSTAIN and REFUSE cases must define at least one "
+                "forbidden_claims trap."
+            )
+
+        return self
+
+
+class GoldenDataset(BaseModel):
+    """Versioned collection of GoldenEvalCases with global uniqueness guarantees."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    version: str = Field(..., min_length=1)
+    description: str = Field(..., min_length=1)
+    cases: tuple[GoldenEvalCase, ...] = Field(..., min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_dataset_uniqueness(self) -> GoldenDataset:
+        seen_ids: set[str] = set()
+        seen_queries: set[str] = set()
+        for case in self.cases:
+            if case.case_id in seen_ids:
+                raise ValueError(f"Duplicate case_id found: {case.case_id}")
+            seen_ids.add(case.case_id)
+
+            normalized_query = " ".join(case.query.lower().split())
+            if normalized_query in seen_queries:
+                raise ValueError(
+                    f"Duplicate query text detected for case {case.case_id}."
+                )
+            seen_queries.add(normalized_query)
+        return self
+
+
+class GoldenValidationIssue(BaseModel):
+    """Actionable failure detected while auditing a GoldenDataset against live data."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    case_id: str = Field(..., min_length=1)
+    check_name: str = Field(..., min_length=1)
+    message: str = Field(..., min_length=1)
+
+
+class GoldenDatasetReport(BaseModel):
+    """Coverage metrics and live grounding summary for a GoldenDataset."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    dataset_version: str = Field(..., min_length=1)
+    total_cases: int = Field(..., ge=1)
+    counts_by_category: dict[str, int]
+    counts_by_split: dict[str, int]
+    counts_by_difficulty: dict[str, int]
+    counts_by_behavior: dict[str, int]
+    counts_by_tool: dict[str, int]
+    corpus_citations_checked: int = Field(..., ge=0)
+    sql_queries_verified: int = Field(..., ge=0)
+    issues: tuple[GoldenValidationIssue, ...] = ()
+
+    @property
+    def is_valid(self) -> bool:
+        """Return True when zero grounding, SQL, or balance issues were detected."""
+        return len(self.issues) == 0
