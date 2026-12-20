@@ -1,4 +1,8 @@
-"""CLI entry points: `rag-benchmark`, `rag-eval`, and `rag-search`."""
+"""CLI entry points for Enterprise RAG Assistant.
+
+Includes `rag-benchmark`, `rag-eval`, `rag-search`, `rag-agent`, `rag-mcp`,
+and `rag-golden`.
+"""
 
 from __future__ import annotations
 
@@ -28,6 +32,13 @@ from enterprise_rag_assistant.embeddings import (
     Embedder,
     GeminiEmbedder,
     LocalLexicalEmbedder,
+)
+from enterprise_rag_assistant.golden_dataset import (
+    DEFAULT_EVAL_DIR,
+    format_golden_report_markdown,
+    load_golden_dataset,
+    parse_corpus_chunks,
+    validate_golden_dataset,
 )
 from enterprise_rag_assistant.llm import (
     GeminiToolLLM,
@@ -712,6 +723,73 @@ def mcp_main(argv: Sequence[str] | None = None) -> int:
         )
         server.run(transport=args.transport)
     return 0
+
+
+def build_golden_parser() -> argparse.ArgumentParser:
+    """Construct the Week 13 `rag-golden` dataset validation & reporting CLI."""
+    parser = argparse.ArgumentParser(
+        prog="rag-golden",
+        description=(
+            "Validate Week 13 Golden Evaluation Dataset schema, stratified split "
+            "balance, live corpus citation anchors, and live SQL ground truth."
+        ),
+    )
+    parser.add_argument(
+        "--eval-dir",
+        type=Path,
+        default=DEFAULT_EVAL_DIR,
+        help="Directory containing golden_dataset.jsonl and golden_dataset_meta.json.",
+    )
+    parser.add_argument(
+        "--raw-dir",
+        type=Path,
+        default=DEFAULT_RAW_DIR,
+        help="Directory containing (or to generate) raw corpus files.",
+    )
+    parser.add_argument(
+        "--regenerate",
+        action="store_true",
+        help="Regenerate raw corpus files before validating citations.",
+    )
+    parser.add_argument(
+        "--postgres",
+        action="store_true",
+        help="Validate SQL ground truth against live PostgreSQL instead of SQLite.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="output_json",
+        help="Emit the GoldenDatasetReport as machine-readable JSON.",
+    )
+    return parser
+
+
+def golden_main(argv: Sequence[str] | None = None) -> int:
+    """Run the Week 13 Golden Dataset validator & coverage report CLI (`rag-golden`)."""
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    args = build_golden_parser().parse_args(argv)
+
+    pdf_path, md_path = _ensure_corpus(args.raw_dir, regenerate=args.regenerate)
+    dataset = load_golden_dataset(args.eval_dir)
+    chunks = parse_corpus_chunks(pdf_path, md_path)
+
+    settings = RagSettings()
+    with _open_warehouse(use_postgres=args.postgres, settings=settings) as warehouse:
+        if warehouse is None:
+            return 2
+        report = validate_golden_dataset(
+            dataset,
+            chunks=chunks,
+            warehouse=warehouse,
+        )
+
+    if args.output_json:
+        sys.stdout.write(report.model_dump_json(indent=2) + "\n")
+    else:
+        sys.stdout.write(format_golden_report_markdown(dataset, report))
+
+    return 0 if report.is_valid else 1
 
 
 if __name__ == "__main__":

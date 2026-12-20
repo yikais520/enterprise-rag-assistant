@@ -28,6 +28,7 @@ rag-eval = "enterprise_rag_assistant.cli:eval_main"
 rag-search = "enterprise_rag_assistant.cli:search_main"
 rag-agent = "enterprise_rag_assistant.cli:agent_main"
 rag-mcp = "enterprise_rag_assistant.cli:mcp_main"
+rag-golden = "enterprise_rag_assistant.cli:golden_main"
 
 [build-system]
 requires = ["uv_build>=0.13.9,<0.14.0"]
