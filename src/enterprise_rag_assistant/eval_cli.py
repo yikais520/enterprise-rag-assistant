@@ -32,12 +32,35 @@ from enterprise_rag_assistant.llm import (
     OfflineRuleAgentLLM,
     ToolCallingLLM,
 )
-from enterprise_rag_assistant.models import EvalSplit, RetrievalMethod
+from enterprise_rag_assistant.models import DocumentChunk, EvalSplit, RetrievalMethod
 from enterprise_rag_assistant.rerankers import LexicalCrossEncoderReranker
 from enterprise_rag_assistant.retrieval_eval import build_retrieval_suite, ingest_corpus
 from enterprise_rag_assistant.sql_engine import SQLiteWarehouseExecutor
 from enterprise_rag_assistant.store import InMemoryChunkStore
 from enterprise_rag_assistant.tracking import publish, save_report
+
+
+def build_eval_agent(
+    llm: ToolCallingLLM, warehouse: SQLiteWarehouseExecutor
+) -> tuple[BoundedEnterpriseAgent, list[DocumentChunk]]:
+    """Use the same lexical retrieval and seeded warehouse across experiments."""
+    store = InMemoryChunkStore()
+    embedder = LocalLexicalEmbedder()
+    chunks = ingest_corpus(
+        DEFAULT_RAW_DIR / PDF_FILENAME,
+        DEFAULT_RAW_DIR / MARKDOWN_FILENAME,
+        embedder=embedder,
+        store=store,
+    )
+    retrievers = build_retrieval_suite(
+        store, embedder=embedder, reranker=LexicalCrossEncoderReranker()
+    )
+    agent = BoundedEnterpriseAgent(
+        llm=llm,
+        warehouse=warehouse,
+        retriever=retrievers[RetrievalMethod.HYBRID_RERANK],
+    )
+    return agent, chunks
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -100,26 +123,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 base_url=settings.gemini_api_base_url,
                 timeout_seconds=settings.http_timeout_seconds,
             )
-    store = InMemoryChunkStore()
-    embedder = LocalLexicalEmbedder()
-    chunks = ingest_corpus(
-        DEFAULT_RAW_DIR / PDF_FILENAME,
-        DEFAULT_RAW_DIR / MARKDOWN_FILENAME,
-        embedder=embedder,
-        store=store,
-    )
-    retrievers = build_retrieval_suite(
-        store, embedder=embedder, reranker=LexicalCrossEncoderReranker()
-    )
     scores = []
     grades: list[AnswerGrade] = []
     fallbacks: list[str] = []
     with closing(SQLiteWarehouseExecutor()) as warehouse:
-        agent = BoundedEnterpriseAgent(
-            llm=llm,
-            warehouse=warehouse,
-            retriever=retrievers[RetrievalMethod.HYBRID_RERANK],
-        )
+        agent, chunks = build_eval_agent(llm, warehouse)
         for case in cases:
             # The agent gets only the question. Grading happens after the run.
             response = agent.run(case.query)

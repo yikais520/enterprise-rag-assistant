@@ -129,3 +129,57 @@ def test_agent_outage_has_no_verifiable_fallback_passages(
     assert report["fallback_cases"] == ["GOLD-005"]
     assert report["summary"]["faithfulness"] is None
     assert report["grades"][0]["errors"] == ["SupportGrade: missing fallback evidence"]
+
+
+def test_calibration_requires_blind_labels(capsys: pytest.CaptureFixture[str]) -> None:
+    from enterprise_rag_assistant.judge_calibration import main as calibrate
+
+    assert calibrate([]) == 0
+    output = capsys.readouterr().out
+    assert "45 days or more" in output and "over 45 days" in output
+    assert "Judge:" not in output and "literal phrases" not in output
+    with pytest.raises(SystemExit, match="2"):
+        calibrate(["--live-judge"])
+    with pytest.raises(SystemExit, match="2"):
+        calibrate(["--labels", "YYY", "Y!", "NNN"])
+
+
+@respx.mock
+def test_calibration_keeps_labels_private_and_counts_errors(
+    judge_env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from enterprise_rag_assistant.judge_calibration import main as calibrate
+
+    monkeypatch.setenv("RAG_LLM_MODEL", "grader")
+    route = respx.post(ENDPOINT).mock(
+        side_effect=[
+            reply({"verdict": "supported", "reason": "Supported."}),
+            reply({"relevant": True, "complete": False, "reason": "Partial."}),
+            reply({"verdict": "supported", "reason": "Misread threshold."}),
+            reply({"relevant": True, "complete": True, "reason": "False pass."}),
+            httpx.Response(403),
+            reply({"relevant": False, "complete": True, "reason": "False failure."}),
+        ]
+    )
+    assert calibrate(["--labels", "YYN", "NYN", "YYY", "--live-judge"]) == 1
+    output = capsys.readouterr().out
+    assert (
+        "support: 1/2 agree, 1 false passes, 0 false failures, 0 no claims, 1 missing"
+        in output
+    )
+    assert "relevance: 2/3 agree, 0 false passes, 1 false failures" in output
+    assert "completeness: 2/3 agree, 1 false passes" in output
+    assert output.count("literal phrases: 2/3") == 2
+    assert route.call_count == 6
+    prompts = [
+        json.loads(json.loads(call.request.content)["contents"][0]["parts"][0]["text"])
+        for call in route.calls
+    ]
+    assert prompts[0]["evidence"] == prompts[2]["evidence"] == prompts[4]["evidence"]
+    assert len({p["answer"] for p in prompts}) == 3
+    for i, prompt in enumerate(prompts):
+        assert set(prompt) == {
+            "question",
+            "answer",
+            "grading_key" if i % 2 else "evidence",
+        }
