@@ -312,6 +312,39 @@ This measures evidence available through the tool trace. The agent may still
 omit the deciding fact from its answer. In GOLD-005, compare the two policy
 exceptions in the reference with the text a rep actually sees.
 
+## Week 14 · Checkpoint 2 — Did the rep get a usable answer?
+
+In GOLD-005 the agent finds the right section, then the offline formatter
+cuts each snippet at 180 characters. Neither the 90-day credit lookback nor
+the equipment payment threshold of more than 45 days makes it to the rep.
+The trace score is perfect even though the answer is incomplete.
+
+The optional Gemini judge uses two independent [structured requests](https://ai.google.dev/api/generate-content).
+
+| Check | What the judge sees alongside the question and answer | Passing condition |
+| --- | --- | --- |
+| Faithfulness | Successful tool outputs, with no grading key | Every factual claim has support in those outputs or the question. Claim-free replies are counted separately. |
+| Relevance and completeness | Reference answer, expected behavior, grading notes, required facts and forbidden claims | The answer addresses the request (relevance) and meets all essential requirements (completeness). Clarifying, abstaining or refusing can be correct. |
+
+Start with one development case. Set `RAG_GEMINI_API_KEY` locally.
+
+```bash
+uv run rag-agent-eval --case GOLD-005 --live-judge
+uv run rag-agent-eval --case GOLD-005 --live-judge --live-agent --json
+```
+
+The first command grades the offline answer. The second also enables Gemini
+generation while keeping lexical retrieval and seeded SQLite fixed. Both
+send synthetic case data to Gemini and may incur charges. Omitting `--case`
+selects all 38 development questions, normally 76 judge calls before retries.
+The judge defaults to the configured agent model. Use `--judge-model` to
+choose another model and check for self-grading bias.
+
+Review each dimension separately. The JSON report includes per-case reasons,
+fallback IDs, rubric version and valid denominators. Missing grades produce
+exit status 1 and are excluded from their metric. Low scores alone still
+exit 0. Compare judge decisions with human labels before setting CI thresholds.
+
 ## Quickstart
 
 ```bash
