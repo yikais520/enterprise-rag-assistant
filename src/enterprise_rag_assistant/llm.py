@@ -307,6 +307,9 @@ class OfflineRuleAgentLLM:
 
     model_name: str = "offline-rule-agent-v1"
 
+    def __init__(self, *, full_snippets: bool = False) -> None:
+        self._full_snippets = full_snippets
+
     _SQL_KEYWORDS: tuple[str, ...] = (
         "account",
         "accounts",
@@ -448,7 +451,8 @@ class OfflineRuleAgentLLM:
                 if hits:
                     lines.append("- Relevant policy citations:")
                     for hit in hits[:3]:
-                        snippet = str(hit.get("text", "")).replace("\n", " ")[:180]
-                        lines.append(f"  - {hit.get('citation')}: {snippet}...")
+                        text = str(hit.get("text", "")).replace("\n", " ")
+                        snippet = text if self._full_snippets else text[:180] + "..."
+                        lines.append(f"  - {hit.get('citation')}: {snippet}")
 
         return LlmTurnOutput(text="\n".join(lines), tool_calls=())

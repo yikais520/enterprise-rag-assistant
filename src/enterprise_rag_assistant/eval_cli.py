@@ -1,8 +1,10 @@
 """Run the Week 14 development benchmark on the fixed Week 13 fixtures."""
 
 import argparse
+import hashlib
 import json
 import sys
+import time
 from collections.abc import Sequence
 from contextlib import closing
 
@@ -35,6 +37,7 @@ from enterprise_rag_assistant.rerankers import LexicalCrossEncoderReranker
 from enterprise_rag_assistant.retrieval_eval import build_retrieval_suite, ingest_corpus
 from enterprise_rag_assistant.sql_engine import SQLiteWarehouseExecutor
 from enterprise_rag_assistant.store import InMemoryChunkStore
+from enterprise_rag_assistant.tracking import publish, save_report
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -44,6 +47,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--k", type=int, default=3, choices=range(1, 11))
     parser.add_argument("--json", action="store_true", help="Include all case scores")
+    parser.add_argument("--save", action="store_true", help="Save a local run report")
+    parser.add_argument("--mlflow", metavar="URI", help="Save and log to MLflow HTTP")
+    parser.add_argument(
+        "--full-snippets",
+        action="store_true",
+        help="Display uncut excerpts in the offline agent",
+    )
     parser.add_argument(
         "--live-judge",
         action="store_true",
@@ -58,6 +68,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.judge_model and not args.live_judge:
         parser.error("--judge-model requires --live-judge")
+    if args.full_snippets and args.live_agent:
+        parser.error("--full-snippets only applies to the offline agent")
+
+    started_ms = time.time_ns() // 1_000_000
     dataset = load_golden_dataset()
     cases = filter_golden_cases(dataset, split=EvalSplit.DEV)
     if args.case is not None:
@@ -65,7 +79,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not cases:
             parser.error("Choose a valid development case ID")
 
-    llm: ToolCallingLLM = OfflineRuleAgentLLM()
+    llm: ToolCallingLLM = OfflineRuleAgentLLM(full_snippets=args.full_snippets)
     judge = None
     if args.live_judge or args.live_agent:
         settings = RagSettings()
@@ -119,8 +133,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     if judge:
         summary.update(summarize_grades(grades))
     status = 1 if any(g.errors for g in grades) else 0
-    if args.json:
+    if args.json or args.save or args.mlflow:
+        fingerprint = hashlib.sha256(
+            "\n".join(c.model_dump_json() for c in cases).encode()
+        ).hexdigest()
         report = {
+            "started_ms": started_ms,
+            "ended_ms": time.time_ns() // 1_000_000,
+            "dev_fingerprint": fingerprint,
+            "case": args.case or "all-dev",
+            "snippets": "n/a"
+            if args.live_agent
+            else ("full" if args.full_snippets else "180"),
+            "retriever": "hybrid_rerank_lexical",
             "dataset": dataset.version,
             "split": "dev",
             "model": llm.model_name,
@@ -132,8 +157,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             "summary": summary,
             "scores": [s.model_dump() for s in scores],
         }
-        sys.stdout.write(json.dumps(report, indent=2) + "\n")
-        return status
+        if args.save or args.mlflow:
+            path = save_report(report)
+            sys.stderr.write(f"Saved {path}\n")
+            if args.mlflow:
+                status = max(status, publish(path, args.mlflow))
+        if args.json:
+            sys.stdout.write(json.dumps(report, indent=2) + "\n")
+            return status
 
     recall = summary["mean_recall_at_k"]
     value = "N/A" if recall is None else f"{recall:.1%}"
@@ -145,6 +176,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"Mean evidence recall@{args.k}: {value} "
         f"({summary['retrieval_cases']} applicable questions)\n"
     )
+    if summary["policy_phrases"]:
+        sys.stdout.write(
+            f"Policy phrases: {summary['policy_phrases']} expected, "
+            f"{summary['phrases_in_evidence']} in evidence, "
+            f"{summary['phrases_in_answer']} in answers\n"
+        )
     if judge:
         sys.stdout.write(f"Judge: {judge.model_name} | rubric {RUBRIC_VERSION}\n")
         for metric, count in (

@@ -345,6 +345,66 @@ fallback IDs, rubric version and valid denominators. Missing grades produce
 exit status 1 and are excluded from their metric. Low scores alone still
 exit 0. Compare judge decisions with human labels before setting CI thresholds.
 
+## Week 14 · Checkpoint 3 — Where did the missing information go?
+
+Keep retrieval fixed. Run the offline agent twice with different display
+limits. Both commands save JSON under `artifacts/runs/` and print the paths.
+
+```bash
+uv run rag-agent-eval --save
+uv run rag-agent-eval --save --full-snippets
+```
+
+| Development measurement | 180 characters per passage | Full passages |
+| --- | ---: | ---: |
+| Mean recall@3 across 19 applicable questions | 75.4% | 75.4% |
+| Required phrases found in retrieved evidence across nine policy questions | 40/43 | 40/43 |
+| Required phrases found in displayed answers across those questions | 5/43 | 40/43 |
+| GOLD-005 phrases in the answer | 0/3 | 3/3 |
+| GOLD-005 answer length in characters | 966 | 2,205 |
+
+These are literal phrase counts. A longer quote can contain every phrase and
+still leave a rep unsure what to do. Inspect three examples before changing the agent.
+
+- **GOLD-005** had both exceptions in the evidence. The offline formatter
+  cut them off. A concise answer should explicitly state both conditions.
+- **GOLD-008** missed the mass outage policy. Searching just the last part
+  of the question recovered it at rank one in a separate manual test.
+- **GOLD-003** expected “airtime refill voucher” while the source said
+  “airtime refill vouchers”. The literal check missed a correct plural.
+
+```bash
+uv run rag-agent-eval --case GOLD-005 --full-snippets
+uv run rag-search 'How are mass outages above 5,000 subscribers handled?' --top-k 1
+```
+
+### Compare runs in MLflow
+
+Start an isolated local server in one terminal from the repository root.
+The first invocation requires package index access.
+
+```bash
+mkdir -p artifacts/mlflow
+cd artifacts/mlflow
+uvx --from mlflow mlflow server --host 127.0.0.1 --port 5000 --backend-store-uri sqlite:///tracking.db
+```
+
+From the repository root in a second terminal, publish the two reports.
+Replace the example filenames with the paths printed above.
+
+```bash
+uv run python -m enterprise_rag_assistant.tracking artifacts/runs/first.json artifacts/runs/second.json
+```
+
+Open [local MLflow](http://127.0.0.1:5000), select `enterprise-rag-dev`
+and compare runs with the same `dev_fingerprint` and scoring cutoff.
+For a new evaluation, `uv run rag-agent-eval --mlflow http://127.0.0.1:5000`
+saves first and then sends parameters and aggregate metrics through the
+[MLflow Tracking REST API](https://mlflow.org/docs/latest/api_reference/rest-api.html).
+Per-case scores and judge comments stay in the local report. Missing grades
+are omitted from the corresponding metric and judge errors mark the run
+failed. Replay creates a new run each time, so retry only missing uploads.
+
 ## Quickstart
 
 ```bash
