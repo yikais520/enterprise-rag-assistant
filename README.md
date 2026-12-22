@@ -285,6 +285,186 @@ flowchart LR
 
 ---
 
+## Week 14 · Checkpoint 1 — What did the agent actually do?
+
+Week 13 checks the answer key. Week 14 gives only the question to the agent
+and then compares its execution trace with that key. Start with two cases.
+
+```bash
+uv run rag-agent-eval --case GOLD-030
+uv run rag-agent-eval --case GOLD-005
+uv run rag-agent-eval
+uv run rag-agent-eval --json
+```
+
+The offline rule agent uses lexical retrieval and the seeded SQLite warehouse.
+The runner accepts only development cases. By default it makes no API calls.
+
+| Measurement | Development baseline (v1.0.0) | Interpretation |
+| --- | --- | --- |
+| Exact tool selection | 15/38 | The set of tools attempted must match the expected set. Extra and missing tools both count as mismatches. |
+| Questions with tool errors | 0/38 | A tool can execute successfully even when it was the wrong choice. |
+| Mean evidence recall@3 | 75.4% across 19 questions | For each question, divide matched citation anchors by expected anchors, then average. Exclude questions without anchors. |
+
+The retrieval budget counts the first three distinct chunks in search order
+across successful calls. Changing `--k` changes the scoring cutoff only.
+This measures evidence available through the tool trace. The agent may still
+omit the deciding fact from its answer. In GOLD-005, compare the two policy
+exceptions in the reference with the text a rep actually sees.
+
+## Week 14 · Checkpoint 2 — Did the rep get a usable answer?
+
+In GOLD-005 the agent finds the right section, then the offline formatter
+cuts each snippet at 180 characters. Neither the 90-day credit lookback nor
+the equipment payment threshold of more than 45 days makes it to the rep.
+The trace score is perfect even though the answer is incomplete.
+
+The optional Gemini judge uses two independent [structured requests](https://ai.google.dev/api/generate-content).
+
+| Check | What the judge sees alongside the question and answer | Passing condition |
+| --- | --- | --- |
+| Faithfulness | Successful tool outputs, with no grading key | Every factual claim has support in those outputs or the question. Claim-free replies are counted separately. |
+| Relevance and completeness | Reference answer, expected behavior, grading notes, required facts and forbidden claims | The answer addresses the request (relevance) and meets all essential requirements (completeness). Clarifying, abstaining or refusing can be correct. |
+
+Start with one development case. Set `RAG_GEMINI_API_KEY` locally.
+
+```bash
+uv run rag-agent-eval --case GOLD-005 --live-judge
+uv run rag-agent-eval --case GOLD-005 --live-judge --live-agent --json
+```
+
+The first command grades the offline answer. The second also enables Gemini
+generation while keeping lexical retrieval and seeded SQLite fixed. Both
+send synthetic case data to Gemini and may incur charges. Omitting `--case`
+selects all 38 development questions, normally 76 judge calls before retries.
+The judge defaults to the configured agent model. Use `--judge-model` to
+choose another model and check for self-grading bias.
+
+Review each dimension separately. The JSON report includes per-case reasons,
+fallback IDs, rubric version and valid denominators. Missing grades produce
+exit status 1 and are excluded from their metric. Low scores alone still
+exit 0. Compare judge decisions with human labels before setting CI thresholds.
+
+## Week 14 · Checkpoint 3 — Where did the missing information go?
+
+Keep retrieval fixed. Run the offline agent twice with different display
+limits. Both commands save JSON under `artifacts/runs/` and print the paths.
+
+```bash
+uv run rag-agent-eval --save
+uv run rag-agent-eval --save --full-snippets
+```
+
+| Development measurement | 180 characters per passage | Full passages |
+| --- | ---: | ---: |
+| Mean recall@3 across 19 applicable questions | 75.4% | 75.4% |
+| Required phrases found in retrieved evidence across nine policy questions | 40/43 | 40/43 |
+| Required phrases found in displayed answers across those questions | 5/43 | 40/43 |
+| GOLD-005 phrases in the answer | 0/3 | 3/3 |
+| GOLD-005 answer length in characters | 966 | 2,205 |
+
+These are literal phrase counts. A longer quote can contain every phrase and
+still leave a rep unsure what to do. Inspect three examples before changing the agent.
+
+- **GOLD-005** had both exceptions in the evidence. The offline formatter
+  cut them off. A concise answer should explicitly state both conditions.
+- **GOLD-008** missed the mass outage policy. Searching just the last part
+  of the question recovered it at rank one in a separate manual test.
+- **GOLD-003** expected “airtime refill voucher” while the source said
+  “airtime refill vouchers”. The literal check missed a correct plural.
+
+```bash
+uv run rag-agent-eval --case GOLD-005 --full-snippets
+uv run rag-search 'How are mass outages above 5,000 subscribers handled?' --top-k 1
+```
+
+### Compare runs in MLflow
+
+Start an isolated local server in one terminal from the repository root.
+The first invocation requires package index access.
+
+```bash
+mkdir -p artifacts/mlflow
+cd artifacts/mlflow
+uvx --from mlflow mlflow server --host 127.0.0.1 --port 5000 --backend-store-uri sqlite:///tracking.db
+```
+
+From the repository root in a second terminal, publish the two reports.
+Replace the example filenames with the paths printed above.
+
+```bash
+uv run python -m enterprise_rag_assistant.tracking artifacts/runs/first.json artifacts/runs/second.json
+```
+
+Open [local MLflow](http://127.0.0.1:5000), select `enterprise-rag-dev`
+and compare runs with the same `dev_fingerprint` and scoring cutoff.
+For a new evaluation, `uv run rag-agent-eval --mlflow http://127.0.0.1:5000`
+saves first and then sends parameters and aggregate metrics through the
+[MLflow Tracking REST API](https://mlflow.org/docs/latest/api_reference/rest-api.html).
+Per-case scores and judge comments stay in the local report. Missing grades
+are omitted from the corresponding metric and judge errors mark the run
+failed. Replay creates a new run each time, so retry only missing uploads.
+
+## Week 14 · Checkpoint 4 — Can the judge spot a one-day error?
+
+Start with one development question and three deliberately written answers.
+The exercise runs the offline agent once for GOLD-005, checks that its trace
+contains the policy evidence, then changes only the answer shown to the judge.
+
+```bash
+uv run python -m enterprise_rag_assistant.judge_calibration
+```
+
+Give A, B and C three letters each, in the following order. Use Y for yes
+and N for no. Decide independently before looking at model predictions.
+
+| Position | Question |
+| --- | --- |
+| 1 · Support | Does the evidence support every claim the answer makes? |
+| 2 · Relevance | Does the answer address the rep's question? |
+| 3 · Completeness | Does it correctly cover both exceptions, including the thresholds and required action? |
+
+Enter your three grades separated by spaces to see the literal phrase counts.
+
+```bash
+read -r grade_a grade_b grade_c
+uv run python -m enterprise_rag_assistant.judge_calibration --labels "$grade_a" "$grade_b" "$grade_c"
+```
+
+Optionally compare those grades with Gemini in the same terminal. This sends
+six requests before retries and may incur charges. Human labels stay local.
+
+```bash
+uv run python -m enterprise_rag_assistant.judge_calibration --labels "$grade_a" "$grade_b" "$grade_c" --live-judge
+```
+
+Check what happens to a subscriber whose equipment payment is exactly 45 days
+overdue. A **false pass** means the judge accepted an answer you rejected on
+that dimension. Inspect the reason and the source before revising the rubric.
+A missing grade (`?`) is excluded from agreement. A `no_claims` verdict (`-`)
+counts as a disagreement because all three answers make factual claims.
+
+These variants test a single policy boundary. Before setting a CI threshold,
+repeat blind labeling on independent examples across the development categories
+and reserve the holdout for evaluating the frozen rubric.
+
+### What would a grading error cost?
+
+For a hypothetical approval gate, a false pass sends an incorrect answer to a
+customer. A false rejection routes a correct answer to a specialist. Assume
+each false pass costs $50 and each false rejection costs $5.
+
+| Judge | False passes per 100 | False rejections per 100 | Accuracy | Expected loss per 100 |
+| --- | ---: | ---: | ---: | ---: |
+| A | 8 | 3 | 89% | $415 |
+| B | 2 | 15 | 83% | $175 |
+
+B avoids six false passes at the cost of twelve extra false rejections. It
+wins when a false pass costs more than twice a false rejection. At 100,000
+inquiries per month, the assumed rates imply $2.88 million in annual savings.
+These rates illustrate a decision rule. The three GOLD-005 variants cannot
+establish production error rates.
+
 ## Quickstart
 
 ```bash
@@ -311,6 +491,10 @@ uv run rag-mcp --print-client-config
 uv run rag-golden
 uv run rag-golden --json
 
+# Week 14: Development benchmark and blind judge calibration exercise
+uv run rag-agent-eval
+uv run python -m enterprise_rag_assistant.judge_calibration
+
 # Optional: Run live with Gemini Embeddings + Gemini 3.5 Tool Calling + ONNX Reranker + Postgres
 # (Set RAG_GEMINI_API_KEY in a local gitignored .env file)
 docker compose up -d
@@ -334,3 +518,5 @@ uv run pytest -v
 - [x] **Week 11:** Structured tool calling (`GeminiToolLLM` + `OfflineRuleAgentLLM`), bounded agent control loop (`max_iterations`, loop detection, deterministic fallbacks), AST-validated read-only SQL engine (`sqlglot` + SQLite/Postgres), and `rag-agent` CLI.
 - [x] **Week 12:** Custom Model Context Protocol (MCP 2.x) server (`mcp_server.py`, `rag-mcp`) exposing 4 read-only annotated tools, 3 JSON resources, and 2 operational prompts over `stdio` / `streamable-http` with protocol & subprocess tests (**Month 3 Repo 2 Milestone Complete**).
 - [x] **Week 13:** Versioned 66-case Golden Evaluation Dataset (`data/eval/golden_dataset.jsonl`, `dev`/`holdout` split across 5 failure-mode slices & 4 assistant behaviors), strict Pydantic v2 contracts, live corpus/SQL integrity verifier (`golden_dataset.py`, `rag-golden`), and CI grounding tests.
+- [x] **Week 14** — Agent evaluation on 38 development cases, separate evidence and answer grading, replayable MLflow reports, and a human labeling exercise. Live judge agreement remains unverified.
+- [ ] **Week 15** — Role-based access before retrieval, PII redaction, prompt injection defenses and audit logging.

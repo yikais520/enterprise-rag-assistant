@@ -178,9 +178,7 @@ class GeminiToolLLM:
                     contents.append({"role": "user", "parts": tool_parts})
         return contents
 
-    def _encode_tools(
-        self, tools: Sequence[ToolDefinition]
-    ) -> list[dict[str, Any]]:
+    def _encode_tools(self, tools: Sequence[ToolDefinition]) -> list[dict[str, Any]]:
         if not tools:
             return []
         declarations = [
@@ -214,6 +212,28 @@ class GeminiToolLLM:
         data: dict[str, Any] = response.json()
         return data
 
+    def generate_structured[T: BaseModel](
+        self, *, instruction: str, prompt: str, schema: type[T]
+    ) -> T:
+        """Request one tool-free JSON response and validate it locally."""
+        payload = {
+            "systemInstruction": {"parts": [{"text": instruction}]},
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "temperature": self._temperature,
+                "responseMimeType": "application/json",
+                "responseJsonSchema": schema.model_json_schema(),
+            },
+        }
+        with httpx.Client(timeout=self._timeout, transport=self._transport) as client:
+            raw = self._post_generate(client, payload)
+        candidates = raw.get("candidates")
+        if not candidates or candidates[0].get("finishReason") != "STOP":
+            raise ValueError("Incomplete or blocked structured response")
+        parts = candidates[0].get("content", {}).get("parts", [])
+        text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+        return schema.model_validate_json(text, strict=True)
+
     def generate_turn(
         self,
         *,
@@ -230,9 +250,7 @@ class GeminiToolLLM:
         if encoded_tools:
             payload["tools"] = encoded_tools
 
-        with httpx.Client(
-            timeout=self._timeout, transport=self._transport
-        ) as client:
+        with httpx.Client(timeout=self._timeout, transport=self._transport) as client:
             raw = self._post_generate(client, payload)
 
         candidates = raw.get("candidates")
@@ -288,6 +306,9 @@ class OfflineRuleAgentLLM:
     """
 
     model_name: str = "offline-rule-agent-v1"
+
+    def __init__(self, *, full_snippets: bool = False) -> None:
+        self._full_snippets = full_snippets
 
     _SQL_KEYWORDS: tuple[str, ...] = (
         "account",
@@ -366,10 +387,7 @@ class OfflineRuleAgentLLM:
         )
 
         executed_tools: list[ToolExecutionResult] = [
-            res
-            for msg in messages
-            if msg.role == "tool"
-            for res in msg.tool_results
+            res for msg in messages if msg.role == "tool" for res in msg.tool_results
         ]
         executed_names = {r.tool_name for r in executed_tools}
 
@@ -433,7 +451,8 @@ class OfflineRuleAgentLLM:
                 if hits:
                     lines.append("- Relevant policy citations:")
                     for hit in hits[:3]:
-                        snippet = str(hit.get("text", "")).replace("\n", " ")[:180]
-                        lines.append(f"  - {hit.get('citation')}: {snippet}...")
+                        text = str(hit.get("text", "")).replace("\n", " ")
+                        snippet = text if self._full_snippets else text[:180] + "..."
+                        lines.append(f"  - {hit.get('citation')}: {snippet}")
 
         return LlmTurnOutput(text="\n".join(lines), tool_calls=())
