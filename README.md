@@ -285,6 +285,33 @@ flowchart LR
 
 ---
 
+## Week 14 · Checkpoint 1 — What did the agent actually do?
+
+Week 13 checks the answer key. Week 14 gives only the question to the agent
+and then compares its execution trace with that key. Start with two cases.
+
+```bash
+uv run rag-agent-eval --case GOLD-030
+uv run rag-agent-eval --case GOLD-005
+uv run rag-agent-eval
+uv run rag-agent-eval --json
+```
+
+The offline rule agent uses lexical retrieval and the seeded SQLite warehouse.
+The runner accepts only development cases. By default it makes no API calls.
+
+| Measurement | Development baseline (v1.0.0) | Interpretation |
+| --- | --- | --- |
+| Exact tool selection | 15/38 | The set of tools attempted must match the expected set. Extra and missing tools both count as mismatches. |
+| Questions with tool errors | 0/38 | A tool can execute successfully even when it was the wrong choice. |
+| Mean evidence recall@3 | 75.4% across 19 questions | For each question, divide matched citation anchors by expected anchors, then average. Exclude questions without anchors. |
+
+The retrieval budget counts the first three distinct chunks in search order
+across successful calls. Changing `--k` changes the scoring cutoff only.
+This measures evidence available through the tool trace. The agent may still
+omit the deciding fact from its answer. In GOLD-005, compare the two policy
+exceptions in the reference with the text a rep actually sees.
+
 ## Quickstart
 
 ```bash
