@@ -13,6 +13,8 @@ from enum import StrEnum
 from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from enterprise_rag_assistant.guardrails import Role
+
 
 class Environment(StrEnum):
     """Runtime deployment environment."""
@@ -39,6 +41,7 @@ class RagSettings(BaseSettings):
         extra="ignore",
     )
 
+    role: Role = Role.BILLING
     environment: Environment = Environment.LOCAL
     gemini_api_key: SecretStr | None = Field(
         default=None,

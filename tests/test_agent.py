@@ -11,6 +11,7 @@ from enterprise_rag_assistant.agent import BoundedEnterpriseAgent
 from enterprise_rag_assistant.cli import agent_main
 from enterprise_rag_assistant.corpus_generator import generate_all_corpus_files
 from enterprise_rag_assistant.embeddings import LocalLexicalEmbedder
+from enterprise_rag_assistant.guardrails import Role
 from enterprise_rag_assistant.llm import (
     ConversationMessage,
     LlmTurnOutput,
@@ -71,6 +72,7 @@ def test_offline_agent_combines_policy_rag_and_read_only_sql(tmp_path: Path) -> 
     warehouse = SQLiteWarehouseExecutor()
     try:
         agent = BoundedEnterpriseAgent(
+            role=Role.ANALYST,
             llm=OfflineRuleAgentLLM(),
             retriever=retriever,
             warehouse=warehouse,
@@ -134,6 +136,7 @@ def test_agent_blocks_unsafe_sql_and_allows_model_self_correction(
     )
     try:
         agent = BoundedEnterpriseAgent(
+            role=Role.ANALYST,
             llm=scripted,
             retriever=retriever,
             warehouse=warehouse,
@@ -184,7 +187,7 @@ def test_agent_enforces_max_iterations_loop_guard_and_llm_error_fallback(
             ]
         )
         loop_resp = BoundedEnterpriseAgent(
-            llm=loop_llm, retriever=retriever, warehouse=warehouse
+            role=Role.ANALYST, llm=loop_llm, retriever=retriever, warehouse=warehouse
         ).run("List schema")
         assert loop_resp.stop_reason == AgentStopReason.LOOP_DETECTED_FALLBACK
         assert loop_resp.fallback_used is True
@@ -229,8 +232,9 @@ def test_agent_enforces_max_iterations_loop_guard_and_llm_error_fallback(
 
 
 def test_cli_rag_agent_offline_exit_zero(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("RAG_ROLE", "analyst")
     code = agent_main(
         [
             "Which West Platinum accounts are high churn risk?",

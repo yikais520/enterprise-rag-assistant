@@ -40,6 +40,7 @@ from enterprise_rag_assistant.golden_dataset import (
     parse_corpus_chunks,
     validate_golden_dataset,
 )
+from enterprise_rag_assistant.guardrails import Blocked, Role, audit_log, guarded_search
 from enterprise_rag_assistant.llm import (
     GeminiToolLLM,
     OfflineRuleAgentLLM,
@@ -50,6 +51,7 @@ from enterprise_rag_assistant.mcp_server import (
     build_mcp_server,
 )
 from enterprise_rag_assistant.models import (
+    AgentStopReason,
     RetrievalMethod,
     SearchFilters,
     SearchQuery,
@@ -91,9 +93,7 @@ def _ensure_corpus(raw_dir: Path, *, regenerate: bool) -> tuple[Path, Path]:
     return pdf_path, md_path
 
 
-def _resolve_embedder(
-    *, live_gemini: bool, settings: RagSettings
-) -> Embedder | None:
+def _resolve_embedder(*, live_gemini: bool, settings: RagSettings) -> Embedder | None:
     if not live_gemini:
         return LocalLexicalEmbedder(dimensions=settings.embedding_dimensions)
     if settings.gemini_api_key is None or not (
@@ -372,9 +372,25 @@ def build_search_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _index_visible_sources(
+    pdf_path: Path, md_path: Path, store: ChunkStore, embedder: Embedder, role: Role
+) -> None:
+    """A shared index might already contain only another role's documents."""
+    missing = tuple(
+        source
+        for source in role.sources
+        if store.count(SearchFilters(source_files=(source,))) == 0
+    )
+    if missing:
+        ingest_corpus(
+            pdf_path, md_path, embedder=embedder, store=store, sources=missing
+        )
+
+
 def search_main(argv: Sequence[str] | None = None) -> int:
     """Run an ad-hoc cited retrieval query with stage-score diagnostics."""
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
+    audit_log.setLevel(logging.INFO)
     args = build_search_parser().parse_args(argv)
     pdf_path, md_path = _ensure_corpus(args.raw_dir, regenerate=args.regenerate)
 
@@ -406,10 +422,13 @@ def search_main(argv: Sequence[str] | None = None) -> int:
     with _open_store(use_pgvector=args.pgvector, settings=settings) as store:
         if store is None:
             return 2
-        if not args.pgvector or store.count() == 0:
-            ingest_corpus(pdf_path, md_path, embedder=embedder, store=store)
+        _index_visible_sources(pdf_path, md_path, store, embedder, settings.role)
         retrievers = build_retrieval_suite(store, embedder=embedder, reranker=reranker)
-        response = retrievers[method].retrieve(search_query)
+        try:
+            response = guarded_search(retrievers[method], search_query, settings.role)
+        except Blocked:
+            logger.warning("Search blocked by policy.")
+            return 1
 
     sys.stdout.write(
         f"\nQuery: {response.query}\n"
@@ -442,9 +461,7 @@ def search_main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
-def _resolve_llm(
-    *, live_gemini: bool, settings: RagSettings
-) -> ToolCallingLLM | None:
+def _resolve_llm(*, live_gemini: bool, settings: RagSettings) -> ToolCallingLLM | None:
     if not live_gemini:
         return OfflineRuleAgentLLM()
     if settings.gemini_api_key is None or not (
@@ -550,6 +567,7 @@ def build_agent_parser() -> argparse.ArgumentParser:
 def agent_main(argv: Sequence[str] | None = None) -> int:
     """Run the Week 11 bounded tool-calling agent CLI (`rag-agent`)."""
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
+    audit_log.setLevel(logging.INFO)
     args = build_agent_parser().parse_args(argv)
     pdf_path, md_path = _ensure_corpus(args.raw_dir, regenerate=args.regenerate)
 
@@ -562,14 +580,17 @@ def agent_main(argv: Sequence[str] | None = None) -> int:
 
     with (
         _open_store(use_pgvector=args.postgres, settings=settings) as store,
-        _open_warehouse(use_postgres=args.postgres, settings=settings) as warehouse,
+        _open_warehouse(
+            use_postgres=args.postgres and settings.role == Role.ANALYST,
+            settings=settings,
+        ) as warehouse,
     ):
         if store is None or warehouse is None:
             return 2
-        if not args.postgres or store.count() == 0:
-            ingest_corpus(pdf_path, md_path, embedder=embedder, store=store)
+        _index_visible_sources(pdf_path, md_path, store, embedder, settings.role)
         retrievers = build_retrieval_suite(store, embedder=embedder, reranker=reranker)
         agent = BoundedEnterpriseAgent(
+            role=settings.role,
             llm=llm,
             retriever=retrievers[RetrievalMethod.HYBRID_RERANK],
             warehouse=warehouse,
@@ -607,7 +628,7 @@ def agent_main(argv: Sequence[str] | None = None) -> int:
                 f"  [iter {step.iteration}] calls=[{calls_desc}] "
                 f"results=[{results_desc}]\n"
             )
-    return 0
+    return int(response.stop_reason == AgentStopReason.BLOCKED)
 
 
 def build_mcp_parser() -> argparse.ArgumentParser:
@@ -671,6 +692,7 @@ def mcp_main(argv: Sequence[str] | None = None) -> int:
         format="%(levelname)s %(message)s",
         stream=sys.stderr,
     )
+    audit_log.setLevel(logging.INFO)
     args = build_mcp_parser().parse_args(argv)
 
     if args.print_client_config:
@@ -694,18 +716,21 @@ def mcp_main(argv: Sequence[str] | None = None) -> int:
 
     with (
         _open_store(use_pgvector=args.postgres, settings=settings) as store,
-        _open_warehouse(use_postgres=args.postgres, settings=settings) as warehouse,
+        _open_warehouse(
+            use_postgres=args.postgres and settings.role == Role.ANALYST,
+            settings=settings,
+        ) as warehouse,
     ):
         if store is None or warehouse is None:
             return 2
-        if not args.postgres or store.count() == 0:
-            chunks = ingest_corpus(pdf_path, md_path, embedder=embedder, store=store)
-        else:
-            chunks = [item.chunk for item in store.list_chunks()]
+        _index_visible_sources(pdf_path, md_path, store, embedder, settings.role)
+        scope = settings.role.scope(SearchFilters())
+        chunks = [item.chunk for item in store.list_chunks(scope)]
 
         retrievers = build_retrieval_suite(store, embedder=embedder, reranker=reranker)
         retriever = retrievers[RetrievalMethod.HYBRID_RERANK]
         agent = BoundedEnterpriseAgent(
+            role=settings.role,
             llm=llm,
             retriever=retriever,
             warehouse=warehouse,
@@ -713,6 +738,7 @@ def mcp_main(argv: Sequence[str] | None = None) -> int:
             max_tool_calls=settings.agent_max_tool_calls,
         )
         server = build_mcp_server(
+            role=settings.role,
             retriever=retriever,
             warehouse=warehouse,
             agent=agent,
