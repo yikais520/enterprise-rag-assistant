@@ -27,7 +27,6 @@ in `stdio` mode, because `stdout` carries raw MCP JSON-RPC 2.0 frames.
 from __future__ import annotations
 
 import json
-import logging
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
@@ -36,17 +35,19 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
-from enterprise_rag_assistant.agent import BoundedEnterpriseAgent
+from enterprise_rag_assistant.agent import (
+    BoundedEnterpriseAgent,
+    EnterpriseToolRegistry,
+)
+from enterprise_rag_assistant.guardrails import Role, clean_payload
 from enterprise_rag_assistant.llm import OfflineRuleAgentLLM
 from enterprise_rag_assistant.models import (
+    AgentStopReason,
     DocumentChunk,
-    SearchFilters,
-    SearchQuery,
+    ToolCallRequest,
 )
 from enterprise_rag_assistant.retrievers import Retriever
-from enterprise_rag_assistant.sql_engine import SqlSafetyError, WarehouseExecutor
-
-logger = logging.getLogger(__name__)
+from enterprise_rag_assistant.sql_engine import WarehouseExecutor
 
 SERVER_NAME = "enterprise-rag-assistant"
 SERVER_VERSION = "0.1.0"
@@ -150,13 +151,33 @@ def build_mcp_server(
     reranker_name: str = "local-lexical-reranker-v1",
     store_backend: str = "InMemoryChunkStore",
     candidate_k: int = 15,
+    role: Role = Role.BILLING,
 ) -> MCPServer:
     """Construct and wire the Week 12 MCP server with tools, resources, and prompts."""
+    role = Role(role)
+    if agent is not None and agent.role != role:
+        raise ValueError("MCP server and agent roles must match.")
+    registry = EnterpriseToolRegistry(
+        retriever=retriever,
+        warehouse=warehouse,
+        candidate_k=candidate_k,
+        role=role,
+    )
+
+    def invoke(name: str, **kwargs: Any) -> dict[str, Any]:
+        result = registry.execute(
+            ToolCallRequest(call_id="mcp", tool_name=name, arguments=kwargs)
+        )
+        if not result.ok:
+            return {"ok": False, "error": result.error}
+        return {"ok": True, **result.output}
+
     active_agent = agent or BoundedEnterpriseAgent(
         llm=OfflineRuleAgentLLM(),
         retriever=retriever,
         warehouse=warehouse,
         candidate_k=candidate_k,
+        role=role,
     )
 
     server = MCPServer(
@@ -193,47 +214,16 @@ def build_mcp_server(
         has_table: bool | None = None,
         section_prefix: str | None = None,
     ) -> dict[str, Any]:
-        cleaned_query = query.strip()
-        if not cleaned_query:
-            return {"ok": False, "error": "Query text cannot be blank.", "results": []}
-        if top_k < 1 or top_k > 10:
-            return {
-                "ok": False,
-                "error": "top_k must be between 1 and 10.",
-                "results": [],
-            }
-
-        filters = SearchFilters(
-            source_files=(source_file,) if source_file else (),
+        result = invoke(
+            "search_policy_docs",
+            query=query,
+            top_k=top_k,
+            source_file=source_file,
             has_table=has_table,
             section_prefix=section_prefix,
         )
-        search_query = SearchQuery(
-            text=cleaned_query,
-            top_k=top_k,
-            candidate_k=max(candidate_k, top_k),
-            method=retriever.method,
-            filters=filters,
-        )
-        resp = retriever.retrieve(search_query)
-        return {
-            "ok": True,
-            "query": resp.query,
-            "method": resp.method.value,
-            "total_candidates_considered": resp.total_candidates_considered,
-            "latency_ms": resp.latency_ms,
-            "citations": [hit.citation for hit in resp.results],
-            "results": [
-                {
-                    "rank": hit.rank,
-                    "score": hit.score,
-                    "citation": hit.citation,
-                    "stage_scores": hit.stage_scores.model_dump(exclude_none=True),
-                    "text": hit.chunk.text,
-                }
-                for hit in resp.results
-            ],
-        }
+        result.setdefault("results", [])
+        return result
 
     @server.tool(
         name="list_warehouse_schema",
@@ -246,7 +236,11 @@ def build_mcp_server(
         annotations=_READ_ONLY_TOOL_ANNOTATIONS,
     )
     def list_warehouse_schema() -> dict[str, Any]:
-        return {"ok": True, "schema": warehouse.describe_schema()}
+        result = invoke("list_warehouse_schema")
+        if not result["ok"]:
+            return result
+        result.pop("ok")
+        return {"ok": True, "schema": result}
 
     @server.tool(
         name="query_warehouse_sql",
@@ -260,31 +254,9 @@ def build_mcp_server(
         annotations=_READ_ONLY_TOOL_ANNOTATIONS,
     )
     def query_warehouse_sql(sql: str) -> dict[str, Any]:
-        try:
-            res = warehouse.execute_read_only(sql)
-            return {
-                "ok": True,
-                "executed_sql": res.executed_sql,
-                "columns": list(res.columns),
-                "row_count": res.row_count,
-                "truncated": res.truncated,
-                "latency_ms": res.latency_ms,
-                "rows": list(res.rows),
-            }
-        except SqlSafetyError as exc:
-            logger.warning("MCP SQL guardrail blocked query: %s", exc)
-            return {
-                "ok": False,
-                "error": f"SQL safety violation: {exc}",
-                "rows": [],
-            }
-        except Exception as exc:
-            logger.warning("MCP SQL execution error: %s", exc)
-            return {
-                "ok": False,
-                "error": f"SQL execution error: {exc}",
-                "rows": [],
-            }
+        result = invoke("query_warehouse_sql", sql=sql)
+        result.setdefault("rows", [])
+        return result
 
     @server.tool(
         name="ask_enterprise_assistant",
@@ -302,7 +274,7 @@ def build_mcp_server(
             return {"ok": False, "error": "Question cannot be blank."}
         response = active_agent.run(cleaned)
         return {
-            "ok": True,
+            "ok": response.stop_reason != AgentStopReason.BLOCKED,
             "question": response.question,
             "answer": response.answer,
             "stop_reason": response.stop_reason.value,
@@ -327,7 +299,10 @@ def build_mcp_server(
         mime_type="application/json",
     )
     def warehouse_schema_resource() -> str:
-        return json.dumps(warehouse.describe_schema(), indent=2)
+        result = invoke("list_warehouse_schema")
+        if result["ok"]:
+            result.pop("ok")
+        return json.dumps(result, indent=2)
 
     @server.resource(
         "enterprise://warehouse/latest-churn-summary",
@@ -340,6 +315,18 @@ def build_mcp_server(
         mime_type="application/json",
     )
     def latest_churn_summary_resource() -> str:
+        if role != Role.ANALYST:
+            role.audit("churn_summary", "deny", "role")
+            return json.dumps({"ok": False, "error": "Access denied."})
+        try:
+            payload = clean_payload(churn_summary())
+        except Exception:
+            role.audit("churn_summary", "error")
+            return json.dumps({"ok": False, "error": "Summary unavailable."})
+        role.audit("churn_summary", "allow")
+        return json.dumps(payload, indent=2, default=str)
+
+    def churn_summary() -> dict[str, Any]:
         latest_run = warehouse.execute_read_only(
             "SELECT run_id, source, generated_at, total_processed, flagged_count, "
             "dead_letter_count, total_annual_rev_at_risk "
@@ -364,7 +351,7 @@ def build_mcp_server(
             }
             for row in by_region.rows
         ]
-        payload = {
+        return {
             "latest_run": latest_run.rows[0] if latest_run.rows else None,
             "high_risk_by_region": regional_rows,
             "pending_dead_letters": (
@@ -373,7 +360,6 @@ def build_mcp_server(
                 else 0
             ),
         }
-        return json.dumps(payload, indent=2, default=str)
 
     @server.resource(
         "enterprise://corpus/manifest",
@@ -384,13 +370,14 @@ def build_mcp_server(
     )
     def corpus_manifest_resource() -> str:
         manifest = _build_corpus_manifest(
-            corpus_chunks,
+            [c for c in corpus_chunks if c.metadata.source_file in role.sources],
             embedder_name=embedder_name,
             reranker_name=reranker_name,
             store_backend=store_backend,
             warehouse_backend=warehouse.backend_name,
         )
-        return json.dumps(manifest, indent=2)
+        role.audit("manifest", "allow")
+        return json.dumps(clean_payload(manifest), indent=2)
 
     # ------------------------------------------------------------------
     # MCP PROMPTS (2 reusable operational triage workflows)
@@ -408,6 +395,15 @@ def build_mcp_server(
         region: str = "West",
         plan_tier: str = "Platinum",
     ) -> str:
+        if (
+            role != Role.ANALYST
+            or region not in {"West", "East", "North", "South"}
+            or plan_tier
+            not in {"Platinum", "Gold", "Silver", "Bronze", "Prepaid", "SMB-Flex"}
+        ):
+            role.audit("triage_prompt", "deny")
+            return "Access denied or invalid prompt parameters."
+        role.audit("triage_prompt", "allow")
         return (
             f"Perform a Q4 retention triage for `{plan_tier}` subscribers in the "
             f"`{region}` region from the latest nightly churn run:\n"
@@ -433,6 +429,10 @@ def build_mcp_server(
         ),
     )
     def investigate_dead_letters(status: str = "pending") -> str:
+        if role != Role.ANALYST or status not in {"pending", "replayed", "discarded"}:
+            role.audit("dead_letters_prompt", "deny")
+            return "Access denied or invalid prompt parameters."
+        role.audit("dead_letters_prompt", "allow")
         return (
             f"Investigate `{status}` dead-letter ingestion records:\n"
             "1. Call `query_warehouse_sql` on `dead_letter_records` where "

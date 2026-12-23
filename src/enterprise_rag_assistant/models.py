@@ -364,6 +364,7 @@ class RetrievalBenchmarkSummary(BaseModel):
 class AgentStopReason(StrEnum):
     """Deterministic termination cause for a bounded agent execution loop."""
 
+    BLOCKED = "blocked"
     COMPLETED = "completed"
     MAX_ITERATIONS_REACHED = "max_iterations_reached"
     MAX_TOOL_CALLS_REACHED = "max_tool_calls_reached"

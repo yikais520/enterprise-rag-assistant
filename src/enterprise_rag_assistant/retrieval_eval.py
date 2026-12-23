@@ -81,13 +81,15 @@ def ingest_corpus(
     embedder: Embedder,
     store: ChunkStore,
     max_chars: int = 850,
+    sources: tuple[str, ...] | None = None,
 ) -> list[DocumentChunk]:
-    """Parse, layout-chunk, embed, and upsert the enterprise corpus into a store."""
-    pdf_doc = LayoutAwarePdfParser().parse(pdf_path)
-    md_doc = MarkdownStructureParser().parse(markdown_path)
-
+    """Index only the requested source files. Benchmarks use the full fixture."""
     chunker = LayoutAwareChunker(max_chars=max_chars)
-    chunks = [*chunker.chunk(pdf_doc), *chunker.chunk(md_doc)]
+    chunks: list[DocumentChunk] = []
+    if sources is None or pdf_path.name in sources:
+        chunks.extend(chunker.chunk(LayoutAwarePdfParser().parse(pdf_path)))
+    if sources is None or markdown_path.name in sources:
+        chunks.extend(chunker.chunk(MarkdownStructureParser().parse(markdown_path)))
 
     written = index_chunks(chunks, embedder=embedder, store=store)
     logger.info(
@@ -518,15 +520,15 @@ def format_category_breakdown_markdown(
     k: int,
 ) -> str:
     """Render per-QueryCategory MRR (and Hit@k) across all evaluated methods."""
-    present_methods = [
-        m for m in METHOD_ORDER if any(r.method == m for r in results)
-    ]
+    present_methods = [m for m in METHOD_ORDER if any(r.method == m for r in results)]
     if not present_methods:
         return ""
 
-    header = "| Query Category | Queries | " + " | ".join(
-        f"`{m.value}` MRR (Hit@{k})" for m in present_methods
-    ) + " |"
+    header = (
+        "| Query Category | Queries | "
+        + " | ".join(f"`{m.value}` MRR (Hit@{k})" for m in present_methods)
+        + " |"
+    )
     sep = "| :--- | ---: | " + " | ".join("---:" for _ in present_methods) + " |"
     lines = [header, sep]
 
@@ -552,9 +554,7 @@ def format_category_breakdown_markdown(
 
 def format_rank_diagnostics(results: Sequence[QueryEvalResult]) -> str:
     """Render per-query rank table (`BM25 -> Dense -> RRF -> Rerank`) for debugging."""
-    present_methods = [
-        m for m in METHOD_ORDER if any(r.method == m for r in results)
-    ]
+    present_methods = [m for m in METHOD_ORDER if any(r.method == m for r in results)]
     if not present_methods:
         return ""
 

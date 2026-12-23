@@ -23,6 +23,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from enterprise_rag_assistant.embeddings import Embedder, cosine_similarity
+from enterprise_rag_assistant.guardrails import redact
 from enterprise_rag_assistant.models import (
     ChunkingStrategy,
     ChunkMetadata,
@@ -147,7 +148,7 @@ def index_chunks(
     if not chunks:
         return 0
 
-    vectors = embedder.embed_texts([chunk.text for chunk in chunks])
+    vectors = embedder.embed_texts([redact(chunk.text) for chunk in chunks])
     indexed = [
         IndexedChunk(
             chunk=chunk,

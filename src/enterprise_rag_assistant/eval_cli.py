@@ -27,6 +27,7 @@ from enterprise_rag_assistant.golden_dataset import (
     filter_golden_cases,
     load_golden_dataset,
 )
+from enterprise_rag_assistant.guardrails import Role
 from enterprise_rag_assistant.llm import (
     GeminiToolLLM,
     OfflineRuleAgentLLM,
@@ -57,6 +58,7 @@ def build_eval_agent(
     )
     agent = BoundedEnterpriseAgent(
         llm=llm,
+        role=Role.ANALYST,
         warehouse=warehouse,
         retriever=retrievers[RetrievalMethod.HYBRID_RERANK],
     )
