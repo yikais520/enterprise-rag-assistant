@@ -12,6 +12,7 @@ Design principles:
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Sequence
 from typing import Any, Literal, Protocol
 
@@ -24,11 +25,13 @@ from tenacity import (
     wait_exponential_jitter,
 )
 
+from enterprise_rag_assistant.account_scope import ACCOUNT_ID, requested_accounts
 from enterprise_rag_assistant.models import (
     ToolCallRequest,
     ToolDefinition,
     ToolExecutionResult,
 )
+from enterprise_rag_assistant.usage import TurnUsage
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +53,7 @@ class LlmTurnOutput(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     text: str | None = None
+    usage: TurnUsage | None = None
     tool_calls: tuple[ToolCallRequest, ...] = ()
 
 
@@ -75,6 +79,14 @@ def _is_retryable_http_error(exc: BaseException) -> bool:
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code in {429, 500, 502, 503, 504}
     return False
+
+
+retry_generation = retry(
+    retry=retry_if_exception(_is_retryable_http_error),
+    stop=stop_after_attempt(4),
+    wait=wait_exponential_jitter(initial=1.0, max=12.0),
+    reraise=True,
+)
 
 
 def sanitize_schema_for_gemini(schema: dict[str, Any]) -> dict[str, Any]:
@@ -114,6 +126,14 @@ def sanitize_schema_for_gemini(schema: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+class NoCandidatesError(ValueError):
+    """An empty generation may still carry prompt usage."""
+
+    def __init__(self, usage: TurnUsage | None) -> None:
+        super().__init__("Gemini generateContent returned no candidates.")
+        self.usage = usage
+
+
 class GeminiToolLLM:
     """Native Google Gemini `generateContent` client with structured tool calling."""
 
@@ -133,6 +153,23 @@ class GeminiToolLLM:
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout_seconds
         self._transport = transport
+
+    def retry_client(self, model: str | None) -> GeminiToolLLM | None:
+        """Keep the same endpoint and cancellable transport when escalating."""
+        if model is None:
+            model = (
+                "gemini-3.6-flash" if self.model_name == "gemini-3.5-flash-lite" else ""
+            )
+        if not model.strip() or model.strip() == self.model_name:
+            return None
+        return type(self)(
+            api_key=self._api_key,
+            model=model.strip(),
+            temperature=self._temperature,
+            base_url=self._base_url,
+            timeout_seconds=self._timeout,
+            transport=self._transport,
+        )
 
     def _encode_messages(
         self, messages: Sequence[ConversationMessage]
@@ -191,23 +228,23 @@ class GeminiToolLLM:
         ]
         return [{"functionDeclarations": declarations}]
 
-    @retry(
-        retry=retry_if_exception(_is_retryable_http_error),
-        stop=stop_after_attempt(4),
-        wait=wait_exponential_jitter(initial=1.0, max=12.0),
-        reraise=True,
-    )
+    def _generation_request(self, payload: dict[str, Any]) -> httpx.Request:
+        return httpx.Request(
+            "POST",
+            f"{self._base_url}/models/{self.model_name}:generateContent",
+            headers={"x-goog-api-key": self._api_key.get_secret_value()},
+            json=payload,
+        )
+
+    def _generate_content(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with httpx.Client(timeout=self._timeout, transport=self._transport) as client:
+            return self._post_generate(client, payload)
+
+    @retry_generation
     def _post_generate(
-        self,
-        client: httpx.Client,
-        payload: dict[str, Any],
+        self, client: httpx.Client, payload: dict[str, Any]
     ) -> dict[str, Any]:
-        endpoint = f"{self._base_url}/models/{self.model_name}:generateContent"
-        headers = {
-            "Content-Type": "application/json",
-            "x-goog-api-key": self._api_key.get_secret_value(),
-        }
-        response = client.post(endpoint, json=payload, headers=headers)
+        response = client.send(self._generation_request(payload))
         response.raise_for_status()
         data: dict[str, Any] = response.json()
         return data
@@ -225,8 +262,7 @@ class GeminiToolLLM:
                 "responseJsonSchema": schema.model_json_schema(),
             },
         }
-        with httpx.Client(timeout=self._timeout, transport=self._transport) as client:
-            raw = self._post_generate(client, payload)
+        raw = self._generate_content(payload)
         candidates = raw.get("candidates")
         if not candidates or candidates[0].get("finishReason") != "STOP":
             raise ValueError("Incomplete or blocked structured response")
@@ -250,12 +286,12 @@ class GeminiToolLLM:
         if encoded_tools:
             payload["tools"] = encoded_tools
 
-        with httpx.Client(timeout=self._timeout, transport=self._transport) as client:
-            raw = self._post_generate(client, payload)
+        raw = self._generate_content(payload)
 
+        usage = TurnUsage.from_gemini(raw.get("usageMetadata"))
         candidates = raw.get("candidates")
         if not isinstance(candidates, list) or not candidates:
-            raise ValueError("Gemini generateContent returned no candidates.")
+            raise NoCandidatesError(usage)
 
         content = candidates[0].get("content", {})
         parts = content.get("parts", [])
@@ -295,7 +331,7 @@ class GeminiToolLLM:
                     )
 
         combined_text = "\n".join(text_chunks) if text_chunks else None
-        return LlmTurnOutput(text=combined_text, tool_calls=tuple(calls))
+        return LlmTurnOutput(text=combined_text, tool_calls=tuple(calls), usage=usage)
 
 
 class OfflineRuleAgentLLM:
@@ -335,16 +371,43 @@ class OfflineRuleAgentLLM:
 
     def _needs_sql(self, question: str) -> bool:
         lowered = question.lower()
-        return any(kw in lowered for kw in self._SQL_KEYWORDS)
+        return bool(ACCOUNT_ID.search(question)) or any(
+            kw in lowered for kw in self._SQL_KEYWORDS
+        )
+
+    def _policy_query(self, question: str) -> str:
+        """Generalize only the account ID in a search of shared policy documents."""
+        query, count = ACCOUNT_ID.subn("subscriber", question)
+        if (
+            count
+            and re.search(r"\bretention (?:bill )?credit\b", query, re.I)
+            and re.search(r"\b(?:eligible|eligibility|qualify|can|may)\b", query, re.I)
+        ):
+            query += (
+                " Check eligibility prerequisites and disqualifying policy exceptions."
+            )
+        return query
 
     def _build_offline_sql(self, question: str) -> str:
         lowered = question.lower()
-        if "dead" in lowered or "dlq" in lowered or "quarantine" in lowered:
+        # Only the fixed ACCT- prefix and ASCII digits can enter these literals.
+        ids = requested_accounts(question)
+        literals = ", ".join(f"'{account}'" for account in sorted(ids))
+        account_filter = f"account_id IN ({literals})" if ids else ""
+        if (
+            "dead" in lowered
+            or "dlq" in lowered
+            or "quarantine" in lowered
+            or (ids and "missing from" in lowered and "churn" in lowered)
+        ):
+            where = f" WHERE {account_filter}" if account_filter else ""
             return (
                 "SELECT dlq_id, run_id, request_id, account_id, error_summary, status "
-                "FROM dead_letter_records ORDER BY dlq_id DESC LIMIT 10"
+                f"FROM dead_letter_records{where} ORDER BY dlq_id DESC LIMIT 10"
             )
-        if "batch" in lowered or "churn_runs" in lowered or "latest run" in lowered:
+        if not ids and (
+            "batch" in lowered or "churn_runs" in lowered or "latest run" in lowered
+        ):
             return (
                 "SELECT run_id, generated_at, total_processed, flagged_count, "
                 "dead_letter_count, total_annual_rev_at_risk "
@@ -352,6 +415,8 @@ class OfflineRuleAgentLLM:
             )
 
         conditions = ["run_id = (SELECT MAX(run_id) FROM churn_runs)"]
+        if account_filter:
+            conditions.append(account_filter)
         for region in ("West", "South", "North", "East"):
             if region.lower() in lowered:
                 conditions.append(f"region = '{region}'")
@@ -399,7 +464,7 @@ class OfflineRuleAgentLLM:
                     ToolCallRequest(
                         call_id="offline-call-1",
                         tool_name="search_policy_docs",
-                        arguments={"query": question, "top_k": 3},
+                        arguments={"query": self._policy_query(question), "top_k": 3},
                     )
                 )
             if self._needs_sql(question) and "list_warehouse_schema" in available:

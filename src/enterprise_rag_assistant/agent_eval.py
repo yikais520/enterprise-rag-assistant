@@ -2,17 +2,25 @@
 
 import re
 from collections.abc import Sequence
+from math import ceil
 from statistics import mean
 
 from pydantic import BaseModel, ConfigDict
 
+from enterprise_rag_assistant.account_scope import (
+    matches_account_scope,
+    requested_accounts,
+    rows_in_scope,
+)
 from enterprise_rag_assistant.models import (
     AgentResponse,
+    AgentStopReason,
     AgentToolName,
     DocumentChunk,
     GoldenCategory,
     GoldenEvalCase,
 )
+from enterprise_rag_assistant.usage import QueryUsage
 
 
 class TraceScore(BaseModel):
@@ -25,6 +33,9 @@ class TraceScore(BaseModel):
     extra_tools: tuple[str, ...]
     failed_tools: tuple[str, ...]
     tool_set_exact: bool
+    account_scope_ok: bool | None
+    account_retry_used: bool
+    account_retry_completed: bool
     anchors_found: int
     anchors_expected: int
     recall_at_k: float | None
@@ -32,6 +43,9 @@ class TraceScore(BaseModel):
     phrases_in_evidence: int
     phrases_in_answer: int
     answer_chars: int
+    total_latency_ms: float
+    stage_ms: dict[str, float]
+    usage: QueryUsage | None
 
 
 def _contains(text: str, phrase: str) -> bool:
@@ -60,9 +74,24 @@ def score_trace(
     retrieved: dict[str, DocumentChunk] = {}
     attempted: set[str] = set()
     failed: set[str] = set()
+    accounts = requested_accounts(case.query)
+    check_scope = (
+        bool(accounts) and AgentToolName.QUERY_WAREHOUSE_SQL in case.expected_tools
+    )
+    sql_checks: list[bool] = []
     for step in response.trace:
         for result in step.tool_results:
             attempted.add(result.tool_name)
+            if check_scope and result.tool_name == AgentToolName.QUERY_WAREHOUSE_SQL:
+                sql = result.output.get("executed_sql")
+                rows = result.output.get("rows")
+                sql_checks.append(
+                    result.ok
+                    and isinstance(sql, str)
+                    and matches_account_scope(sql, accounts)
+                    and isinstance(rows, (tuple, list))
+                    and rows_in_scope(rows, accounts)
+                )
             if not result.ok:
                 failed.add(result.tool_name)
                 continue
@@ -91,6 +120,16 @@ def score_trace(
         extra_tools=tuple(sorted(attempted - expected)),
         failed_tools=tuple(sorted(failed)),
         tool_set_exact=attempted == expected,
+        account_retry_used=response.account_retry_used,
+        account_retry_completed=(
+            response.account_retry_used
+            and response.stop_reason == AgentStopReason.COMPLETED
+            and bool(sql_checks)
+            and sql_checks[-1]
+        ),
+        account_scope_ok=(bool(sql_checks) and all(sql_checks))
+        if check_scope
+        else None,
         anchors_found=found,
         anchors_expected=total,
         recall_at_k=found / total if total else None,
@@ -101,6 +140,9 @@ def score_trace(
         ),
         phrases_in_answer=sum(_contains(response.answer, p) for p in phrases),
         answer_chars=len(response.answer),
+        total_latency_ms=response.total_latency_ms,
+        stage_ms=response.stage_ms,
+        usage=response.usage,
     )
 
 
@@ -109,10 +151,34 @@ def summarize_traces(scores: Sequence[TraceScore]) -> dict[str, int | float | No
     if not scores:
         raise ValueError("Cannot summarize zero cases")
     recalls = [s.recall_at_k for s in scores if s.recall_at_k is not None]
+    scopes = [s.account_scope_ok for s in scores if s.account_scope_ok is not None]
+    usage = [s.usage for s in scores if s.usage is not None]
+    costs = [u.estimated_cost_usd for u in usage if u.estimated_cost_usd is not None]
+    saved = [
+        u.estimated_cache_savings_usd
+        for u in usage
+        if u.estimated_cache_savings_usd is not None
+    ]
+    cached = [u.cached_input_tokens for u in usage if u.cached_input_tokens is not None]
+    # Nearest rank: use an observed duration even for a single case.
+    times = sorted(s.total_latency_ms for s in scores)
     return {
         "cases": len(scores),
+        "priced_cases": len(costs),
+        "mean_agent_cost_usd": mean(costs) if len(costs) == len(scores) else None,
+        "cached_input_tokens": sum(cached) if len(cached) == len(scores) else None,
+        "estimated_cache_savings_usd": sum(saved)
+        if len(saved) == len(scores)
+        else None,
+        "agent_p50_ms": times[ceil(0.50 * len(times)) - 1],
+        "agent_p95_ms": times[ceil(0.95 * len(times)) - 1],
         "exact_tool_sets": sum(s.tool_set_exact for s in scores),
         "tool_selection_accuracy": mean(s.tool_set_exact for s in scores),
+        "account_retries": sum(s.account_retry_used for s in scores),
+        "account_retries_completed": sum(s.account_retry_completed for s in scores),
+        "account_scope_cases": len(scopes),
+        "account_scope_passes": sum(scopes),
+        "account_scope_accuracy": mean(scopes) if scopes else None,
         "cases_with_tool_errors": sum(bool(s.failed_tools) for s in scores),
         "retrieval_cases": len(recalls),
         "mean_recall_at_k": mean(recalls) if recalls else None,

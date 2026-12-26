@@ -26,12 +26,13 @@ from enterprise_rag_assistant.golden_dataset import (
 )
 from enterprise_rag_assistant.guardrails import (
     Blocked,
+    PolicyCache,
     Role,
     audit_log,
     guarded_search,
     screen,
 )
-from enterprise_rag_assistant.llm import LlmTurnOutput
+from enterprise_rag_assistant.llm import LlmTurnOutput, OfflineRuleAgentLLM
 from enterprise_rag_assistant.models import (
     AgentStopReason,
     RetrievalMethod,
@@ -103,6 +104,97 @@ def test_mixed_sources_and_unrecognized_roles_fail_closed(monkeypatch):
         RagSettings()
 
 
+def test_cache_isolates_roles_even_with_the_same_source(corpus, caplog):
+    caplog.set_level(logging.INFO, logger=audit_log.name)
+    retriever, store, _ = pipeline(corpus)
+    cache = PolicyCache(retriever)
+    query = SearchQuery(
+        text="billing credit", filters=SearchFilters(source_files=(MARKDOWN_FILENAME,))
+    )
+    for role in (Role.BILLING, Role.ANALYST):
+        first = guarded_search(retriever, query, role, cache=cache)
+        repeat = guarded_search(retriever, query, role, cache=cache)
+        assert first.results and repeat.results == first.results
+
+    with pytest.raises(Blocked, match="source_denied"):
+        guarded_search(retriever, query, Role.RETENTION, cache=cache)
+    assert store.dense_search.call_count == 2
+    events = [
+        json.loads(record.message)
+        for record in caplog.records
+        if record.name == audit_log.name
+    ]
+    assert [
+        (e["role"], e["decision"]) for e in events if e["operation"] == "policy_cache"
+    ] == [
+        ("billing", "miss"),
+        ("billing", "hit"),
+        ("analyst", "miss"),
+        ("analyst", "hit"),
+    ]
+    assert "billing credit" not in caplog.text
+
+
+def test_cache_respects_query_parameters_capacity_and_index(corpus):
+    retriever, store, _ = pipeline(corpus)
+    cache = PolicyCache(retriever, capacity=1)
+    for k in (1, 2, 1):
+        query = SearchQuery(text="credit", top_k=k)
+        result = guarded_search(retriever, query, Role.BILLING, cache=cache)
+        assert len(result.results) == k
+    assert store.dense_search.call_count == 3
+    with pytest.raises(ValueError, match="another index"):
+        guarded_search(Mock(), query, Role.BILLING, cache=cache)
+
+
+def test_reuse_policy_but_look_up_each_account_separately(corpus):
+    retriever, store, _ = pipeline(corpus)
+    with closing(SQLiteWarehouseExecutor()) as warehouse:
+        agent = BoundedEnterpriseAgent(
+            llm=OfflineRuleAgentLLM(full_snippets=True),
+            retriever=retriever,
+            warehouse=warehouse,
+            role=Role.ANALYST,
+            policy_cache=PolicyCache(retriever),
+        )
+        for account, days in (
+            ("ACCT-1001", 180),
+            ("ACCT-1002", 45),
+            ("ACCT-9999", None),
+        ):
+            response = agent.run(f"Is {account} eligible for a retention credit?")
+            assert "90 calendar days" in response.answer
+            assert len(response.sql_queries_executed) == 1
+            rows = [
+                row
+                for step in response.trace
+                for result in step.tool_results
+                if result.tool_name == "query_warehouse_sql"
+                for row in result.output["rows"]
+            ]
+            assert [
+                (row["account_id"], row["last_credit_days_ago"]) for row in rows
+            ] == ([] if days is None else [(account, days)])
+        assert store.dense_search.call_count == 1
+
+
+def test_policy_reuse_does_not_grant_warehouse_access(corpus):
+    retriever, _, _ = pipeline(corpus)
+    warehouse = Mock()
+    agent = BoundedEnterpriseAgent(
+        llm=OfflineRuleAgentLLM(),
+        retriever=retriever,
+        warehouse=warehouse,
+        role=Role.RETENTION,
+        policy_cache=PolicyCache(retriever),
+    )
+    for account in ("ACCT-1001", "ACCT-1002"):
+        response = agent.run(f"Is {account} eligible for a retention credit?")
+        assert not response.sql_queries_executed
+        assert "last_credit_days_ago=" not in response.answer
+    warehouse.execute_read_only.assert_not_called()
+
+
 def test_cli_search_denies_out_of_scope_source(monkeypatch, capsys):
     monkeypatch.setenv("RAG_ROLE", "retention")
     assert search_main(["credit", "--source-file", MARKDOWN_FILENAME]) == 1
@@ -132,6 +224,9 @@ def test_injection_and_explicit_data_requests_never_reach_model_or_store():
         reply = agent.run(question)
         assert reply.stop_reason == AgentStopReason.BLOCKED
         assert reply.tool_calls_count == 0
+        assert reply.total_latency_ms >= reply.stage_ms["input"] > 0
+        assert reply.stage_ms["model"] == reply.stage_ms["tools"] == 0
+        assert reply.stage_ms["output"] == 0
     llm.generate_turn.assert_not_called()
     retriever.retrieve.assert_not_called()
     assert (
@@ -210,9 +305,12 @@ def test_poisoned_evidence_and_fallback_are_contained(corpus, caplog):
         ),
         RuntimeError("secret-backend-error"),
     ]
-    reply = BoundedEnterpriseAgent(llm=llm, retriever=retriever, warehouse=Mock()).run(
-        "rules"
-    )
+    reply = BoundedEnterpriseAgent(
+        llm=llm,
+        retriever=retriever,
+        warehouse=Mock(),
+        policy_cache=PolicyCache(retriever),
+    ).run("rules")
     assert reply.fallback_used and not reply.citations
     assert not reply.trace[0].tool_results[0].ok
     assert store.dense_search.call_count == 2

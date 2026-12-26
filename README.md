@@ -346,8 +346,9 @@ choose another model and check for self-grading bias.
 
 Review each dimension separately. The JSON report includes per-case reasons,
 fallback IDs, rubric version and valid denominators. Missing grades produce
-exit status 1 and are excluded from their metric. Low scores alone still
-exit 0. Compare judge decisions with human labels before setting CI thresholds.
+exit status 1 and are excluded from their metric. Low scores alone exit 0
+unless you select the Week 16 `--gate` mode. Compare judge decisions with
+human labels before using live grades for release decisions.
 
 ## Week 14 · Checkpoint 3 — Where did the missing information go?
 
@@ -536,6 +537,283 @@ The design draws on OWASP guidance for [prompt injection](https://genai.owasp.or
 [vector access controls](https://genai.owasp.org/llmrisk/llm082025-vector-and-embedding-weaknesses/)
 and [safe logging](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html).
 
+## Week 16 · Latency, token costs and evaluation gates
+
+Run the two offline checks below to see why a passing faithfulness check
+can coexist with an incomplete answer.
+
+```bash
+uv run --frozen rag-agent-eval --gate
+uv run --frozen rag-agent-eval --gate --full-snippets
+```
+
+| Answer format | Recall@3 | Extractive faithfulness | Expected policy phrases in answers |
+| --- | ---: | ---: | ---: |
+| First 180 characters per passage | 80.7% | 35/35 | 5/43 |
+| Full passages | 80.7% | 35/35 | 40/43 |
+
+Both versions quote retrieved evidence accurately. The short format often
+cuts off the rule the rep needs. Phrase counts diagnose omissions but cannot
+establish that a rep received a useful answer. For a concrete example,
+compare GOLD-005 with and without `--full-snippets`.
+
+### Checkpoint 1 — Where does the agent spend time?
+
+Run the offline benchmark, then inspect one question.
+
+```bash
+uv run rag-agent-eval
+uv run rag-agent-eval --case GOLD-005
+```
+
+The timer in [agent.py](src/enterprise_rag_assistant/agent.py) starts before
+input screening and ends when the agent has a screened answer or a refusal.
+It excludes corpus setup, evaluation, and delivery to the client.
+The benchmark sorts 38 request durations and reports the 19th (p50) and
+37th (p95) using nearest rank. Each question runs once. The offline model
+uses local rules, so these measurements cannot predict live model latency.
+
+For a single case, add up input screening, model calls, tools (including
+fallback search), output checks on each turn and the final answer, and
+other work such as assembling the response. The stages run sequentially.
+Tool time already includes retrieval and reranking. Counting those again
+would inflate the total. Use `--json` for each case's `stage_ms` and
+`total_latency_ms`.
+
+### Checkpoint 2 — What does one query cost?
+
+The agent picks the model, supplies the conversation and runs the tools.
+Gemini reports [token counts](https://ai.google.dev/api/generate-content#UsageMetadata)
+for each generation. [usage.py](src/enterprise_rag_assistant/usage.py) adds
+those counts across turns and estimates the cost of agent generation.
+
+This **mocked example** uses the [standard paid Gemini 3.5 Flash-Lite rates](https://ai.google.dev/gemini-api/docs/pricing#gemini-3.5-flash-lite)
+checked on 2026-12-25. The example has no cache hits. Each row uses the
+full prompt sent on that turn, including any repeated history.
+
+| Turn | Input tokens | Output tokens | Estimated USD |
+| --- | ---: | ---: | ---: |
+| Tool selection | 2,000 | 100 | $0.000850 |
+| Answer synthesis | 6,000 | 500 | $0.003050 |
+| **One query** | **8,000** | **600** | **$0.003900** |
+
+Per million tokens, the estimate uses $0.30 for regular input, $0.03 for
+cached input and $2.50 for output including thinking. Cached tokens are
+part of the prompt. Subtract them before pricing regular input. We count
+separately reported tool prompts at the regular input rate.
+
+Run `uv run pytest -q tests/test_usage.py` to reproduce the example offline.
+For a live measurement, `uv run rag-agent-eval --case GOLD-005 --live-agent --json`
+sends the question and agent context to Gemini and may incur charges.
+Inspect `scores[0].usage.turns` and `scores[0].usage.estimated_cost_usd`.
+
+Offline rules and requests refused before generation use zero provider tokens.
+Missing counts or an unpriced model leave cost unknown and suppress the
+run-wide mean. The estimate excludes embeddings, judge calls, storage,
+service fees, unreported retry usage and account-specific discounts.
+
+### Checkpoint 3 — What if the client leaves?
+
+Run this local lab in two terminals. The server uses the host's `RAG_ROLE`,
+offline retrieval, and a seeded warehouse. Keep it on loopback. It has no
+user authentication. Only `--live-agent` enables Gemini generation.
+
+```bash
+# Terminal 1
+uv run python -m enterprise_rag_assistant.stream
+
+# Terminal 2
+curl -N http://127.0.0.1:8000/ask -H 'Content-Type: application/json' \
+  -d '{"question":"How do I escalate a billing dispute?"}'
+```
+
+The POST response streams fixed progress labels as server-sent events.
+The only answer event contains the screened answer or refusal. A browser
+client can read this POST stream with `fetch` and stop it with `AbortController`.
+
+In [stream.py](src/enterprise_rag_assistant/stream.py), `EventSourceResponse`
+listens for [ASGI disconnects](https://asgi.readthedocs.io/en/latest/specs/www.html#disconnect-receive-event)
+while the agent works. The library cancels the producer and its async model
+request. The close handler records `client_disconnected` only if generation
+was unfinished. A synchronous tool already running may finish, then the
+worker checks cancellation before starting more work. Closing the outbound
+request does not guarantee a provider will stop computation or billing.
+
+The offline agent often finishes too fast to interrupt manually. Run
+`uv run pytest -q tests/test_stream.py -k disconnect` to simulate a client
+leaving while the model call is pending, without a live API key.
+
+### Checkpoint 4 — Who can reuse a policy search?
+
+Send the same POST twice to the running server. Look for a `policy_cache`
+miss followed by a hit in the audit log. Both calls still run the agent
+and check the answer. Only the document search and reranking are reused.
+
+[guarded_search](src/enterprise_rag_assistant/guardrails.py) applies the
+host's source permissions before lookup. The key combines the role and
+a digest of the exact screened search, including filters and ranking
+parameters. Hits pass through source and content checks again. An analyst
+and a billing rep searching the same SOP get separate entries. A retention
+rep requesting that SOP is denied before lookup.
+
+The local SSE server keeps the 128 most recently used searches for its
+fixed in-memory index. Restart it to reload changed documents and clear
+the cache. SQL rows and generated answers stay out. The evaluation runner
+keeps caching off. This lab has no per-customer or tenant permissions.
+Any shared deployment would need to enforce those boundaries on every hit.
+
+```bash
+uv run pytest -q tests/test_guardrails.py -k cache
+```
+
+### Checkpoint 4.2 — Reuse the rule and look up each account
+
+The [offline agent](src/enterprise_rag_assistant/llm.py) recognizes IDs
+like `ACCT-1001`. It replaces them with `subscriber` only in the policy
+search and asks for prerequisites and exceptions on retention credit
+eligibility questions. For an analyst, the original ID selects the latest
+account record in a separate read-only query. An unknown ID returns no
+matching row. Billing and retention roles still lack warehouse access.
+
+| Run 102 | Days since prior credit | Standard Q4 credit under the reference policy |
+| --- | ---: | --- |
+| ACCT-1001 | 180 | Eligible, subject to Director approval |
+| ACCT-1002 | 45 | Ineligible under the 90-day rule |
+
+The offline agent displays evidence. The decisions above come from the
+GOLD-029 and GOLD-030 reference answers. Compare the evidence with
+`uv run rag-agent-eval --case GOLD-030 --full-snippets`. Run
+`uv run pytest -q tests/test_guardrails.py -k reuse` to check that a shared
+policy search never replaces an account lookup.
+
+For these 38 development cases, exact tool sets rose from 17/38 to 22/38.
+Mean evidence recall@3 rose from 75.4% to 80.7% across 19 applicable
+questions. Those changes come from routing and query wording. The evaluation
+cache stays off. The server still uses exact policy keys. Similarity alone
+never authorizes reuse of a customer decision.
+
+### Checkpoint 4.3 — How much of the prompt did Gemini reuse?
+
+The agent sends the same system instructions and tool definitions for a
+given role, followed by each conversation. Gemini can reuse computation
+for a matching prefix and still generate a fresh answer. Its
+[implicit cache](https://ai.google.dev/gemini-api/docs/caching#implicit-caching)
+is automatic. A repeated prefix alone does not guarantee a hit.
+
+This example uses **mocked usage** and the standard paid rates from
+Checkpoint 2. Each call contains 5,000 shared tokens, 200 new input tokens
+and 100 output tokens.
+
+| Model call | Input tokens | Cached portion | Estimated USD | Savings vs. uncached |
+| --- | ---: | ---: | ---: | ---: |
+| First question | 5,200 | 0 | $0.00181 | $0 |
+| Different question, same prefix | 5,200 | 5,000 | $0.00046 | $0.00135 |
+
+Run `uv run pytest -q tests/test_usage.py -k prefix` to verify the example.
+For live runs, inspect `usage.cached_input_tokens` and
+`usage.estimated_cache_savings_usd` in each evaluation score. The first
+adds up Gemini's [reported cached tokens](https://ai.google.dev/api/generate-content#UsageMetadata)
+across model turns. The second estimates the discount on those tokens alone.
+The totals exclude local policy search hits, which save retrieval work.
+
+### Checkpoint 5.1 — Did the SQL tool look up the requested account?
+
+The tool selection score compares names. A model can call every expected
+tool and still request the wrong record. Run the regression test to see
+the distinction, then check the development benchmark.
+
+```bash
+uv run pytest -q tests/test_account_scope.py -k right_tools
+uv run rag-agent-eval
+```
+
+The test asks about ACCT-1001 and scripts the correct tools with a query
+for ACCT-1002. The name check passes, the account check fails, and the
+warehouse executes zero queries.
+
+For agent questions containing explicit `ACCT-<digits>` IDs, the
+[account check](src/enterprise_rag_assistant/account_scope.py) requires a
+single account table and a mandatory `account_id = ...` or `IN (...)`
+filter covering exactly those IDs. Joins, unions, and CTEs are rejected
+for these lookups. Each returned row must identify a requested account.
+The agent withholds mismatched rows and stops. A rejected query can receive
+one correction before execution, as described below.
+
+The benchmark checks SQL scope only when a case names accounts and expects
+SQL. Missing or failed calls fail the check. A correctly filtered query may
+return zero rows. The offline agent passed 8/8 applicable development cases.
+This checks agreement with the question. It cannot establish which customers
+the caller may access. Direct SQL tool calls without an agent question
+still rely on the existing role and read-only checks.
+
+### Checkpoint 5.2 — When is it worth retrying?
+
+If the proposed read-only SQL fails the named-account check, the live
+agent can ask a second model for one corrected query. The original query
+never runs. The new model receives the screened question, the warehouse
+schema and any screened policy excerpts. It starts a fresh conversation
+without the rejected query or the first model's thought signatures.
+
+| Event | Agent action |
+| --- | --- |
+| Query passes on the first try | Continue with the original model |
+| Account filter fails before execution | Allow one correction if two model turns and one tool call remain |
+| Corrected SQL passes and its rows match | Use the second model for the answer with tools disabled |
+| Correction fails, forbidden SQL is proposed, or rows contain an unexpected ID | Stop and withhold the result |
+
+The live CLI, evaluation runner, MCP agent and SSE server pair the default
+`gemini-3.5-flash-lite` with `gemini-3.6-flash` for recovery. Set
+`RAG_ACCOUNT_RETRY_MODEL` to choose another model or set it to an empty
+string to disable escalation. Custom primary models have no automatic
+pairing. The offline rule agent never contacts a provider.
+
+Run `uv run pytest -q tests/test_account_retry.py tests/test_account_scope.py`
+to simulate both outcomes. Check `account_retries_completed` alongside
+`account_retries`. A recovered request still fails the strict
+`account_scope_ok` metric. Completion alone says nothing about answer quality.
+
+`usage.turn_models` identifies the model behind each usage record. The
+estimate includes the first attempt, correction and synthesis at their
+respective [standard token rates](https://ai.google.dev/gemini-api/docs/pricing#gemini-3.6-flash).
+The estimator switches the Flash rate on January 1, 2027 UTC. Transport
+retries for transient network failures are separate from model corrections.
+
+### Checkpoint 6 — Would a 50% cost cut justify 77% recall?
+
+Run `uv run --frozen rag-agent-eval --gate` to reproduce the offline check in
+[GitHub Actions](.github/workflows/ci.yml). Use `--json` for case IDs and
+failure reasons. The [lab thresholds](src/enterprise_rag_assistant/eval_gate.py)
+apply to the 38 development cases in v1. They are provisional regression
+limits. A production team should set its own limits using the consequences
+of missed evidence and unsupported claims.
+
+| Check | Required | Current offline result |
+| --- | ---: | ---: |
+| Mean evidence recall@3 | At least 80% | 80.7% across 19 questions |
+| GOLD-030, the 90-day credit exception | All required evidence | 1/1 |
+| Extractive faithfulness | 100% | 35/35 checkable responses |
+| Named-account SQL scope | 100% | 8/8 |
+
+The offline grader checks each displayed excerpt, citation, SQL summary
+and row against successful tool outputs. It excludes three refusals. It
+cannot tell whether the excerpts resolve the question. For example, only
+5 of 43 expected policy phrases appear in the default truncated answers.
+Missing grades, an answerable case with no claims or incomplete coverage
+fail the gate. Live generation requires `--live-judge` in gate mode and
+uses Week 14's support rubric instead of literal matching. Live judging
+costs money and remains uncalibrated. CI runs without API credentials.
+
+At 77%, the candidate fails even if inference costs fall by half. Inspect
+the lost passages before making a trade-off. Losing GOLD-030 alone drops
+recall by 1/19, from 80.7% to 75.4%, and could mislead a rep about a recent
+credit. Recovering evidence elsewhere can hide that loss in the average,
+so GOLD-030 has its own check. Run `uv run pytest -q tests/test_eval_gate.py`
+to see both scenarios.
+
+The workflow fails the existing `quality` job on a regression. GitHub
+enforces that result at merge time only when the repository requires the
+[status check on main](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging).
+
 ## Quickstart
 
 ```bash
@@ -575,7 +853,8 @@ RAG_DATABASE_URL="postgresql://rag:localragpassword@127.0.0.1:5433/rag_db" \
   RAG_ROLE=analyst uv run rag-agent "Which Platinum or Gold accounts in the West region are flagged HIGH churn risk in the latest run? Check Q4 eligibility exceptions." \
   --live-gemini --live-reranker --postgres --show-trace
 
-# Quality checks (mirrors GitHub Actions CI)
+# Week 16: Offline evaluation gate and quality checks (mirrors GitHub Actions CI)
+uv run --frozen rag-agent-eval --gate
 uv run ruff check src tests
 uv run mypy src
 uv run pytest -v
@@ -591,3 +870,5 @@ uv run pytest -v
 - [x] **Week 13:** Versioned 66-case Golden Evaluation Dataset (`data/eval/golden_dataset.jsonl`, `dev`/`holdout` split across 5 failure-mode slices & 4 assistant behaviors), strict Pydantic v2 contracts, live corpus/SQL integrity verifier (`golden_dataset.py`, `rag-golden`), and CI grounding tests.
 - [x] **Week 14** — Agent evaluation on 38 development cases, separate evidence and answer grading, replayable MLflow reports, and a human labeling exercise. Live judge agreement remains unverified.
 - [x] **Week 15** — Role-based access before retrieval, PII redaction, prompt injection defenses and audit logging.
+- [x] **Week 16 lab** — Latency profiling, token accounting, SSE progress, policy caching, model retry and the offline evaluation gate.
+- [ ] **Week 16 release** — Verify the GitHub Actions run and require the `quality` check on `main`.

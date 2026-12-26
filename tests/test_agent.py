@@ -85,6 +85,15 @@ def test_offline_agent_combines_policy_rag_and_read_only_sql(tmp_path: Path) -> 
         assert resp.fallback_used is False
         assert resp.iterations == 3
         assert resp.tool_calls_count == 3
+        assert all(ms > 0 for ms in resp.stage_ms.values())
+        assert sum(resp.stage_ms.values()) == pytest.approx(resp.total_latency_ms)
+        assert (
+            resp.stage_ms["tools"]
+            >= sum(
+                result.latency_ms for step in resp.trace for result in step.tool_results
+            )
+            - 0.002
+        )  # Each nested tool timer rounds to the nearest microsecond.
         assert len(resp.citations) >= 1
         assert len(resp.sql_queries_executed) == 1
         assert "ACCT-1001" in resp.answer
@@ -225,6 +234,8 @@ def test_agent_enforces_max_iterations_loop_guard_and_llm_error_fallback(
         ).run("What is the manager audit rule for RC-TRADE-VAL?")
         assert err_resp.stop_reason == AgentStopReason.LLM_ERROR_FALLBACK
         assert err_resp.fallback_used is True
+        assert err_resp.stage_ms["model"] > 0
+        assert err_resp.stage_ms["tools"] > 0
         assert len(err_resp.citations) >= 1
         assert "billing_escalation_sop.md" in err_resp.citations[0]
     finally:
