@@ -592,6 +592,9 @@ def agent_main(argv: Sequence[str] | None = None) -> int:
         agent = BoundedEnterpriseAgent(
             role=settings.role,
             llm=llm,
+            account_retry_llm=llm.retry_client(settings.account_retry_model)
+            if isinstance(llm, GeminiToolLLM)
+            else None,
             retriever=retrievers[RetrievalMethod.HYBRID_RERANK],
             warehouse=warehouse,
             max_iterations=args.max_iterations,
@@ -605,6 +608,10 @@ def agent_main(argv: Sequence[str] | None = None) -> int:
         f"Tool Calls: {response.tool_calls_count} | "
         f"Latency: {response.total_latency_ms:.1f} ms\n\n"
     )
+    if response.account_retry_used:
+        sys.stdout.write("Account lookup required a model retry.\n")
+    if response.usage is not None:
+        sys.stdout.write(response.usage.describe() + "\n")
     sys.stdout.write(response.answer + "\n")
 
     if response.citations:
@@ -732,6 +739,9 @@ def mcp_main(argv: Sequence[str] | None = None) -> int:
         agent = BoundedEnterpriseAgent(
             role=settings.role,
             llm=llm,
+            account_retry_llm=llm.retry_client(settings.account_retry_model)
+            if isinstance(llm, GeminiToolLLM)
+            else None,
             retriever=retriever,
             warehouse=warehouse,
             max_iterations=settings.agent_max_iterations,

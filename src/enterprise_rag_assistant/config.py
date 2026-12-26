@@ -54,6 +54,7 @@ class RagSettings(BaseSettings):
     reranker_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
     reranker_batch_size: int = Field(default=32, ge=1, le=128)
     llm_model: str = "gemini-3.5-flash-lite"
+    account_retry_model: str | None = None
     llm_temperature: float = Field(default=0.0, ge=0.0, le=1.0)
     agent_max_iterations: int = Field(default=5, ge=1, le=12)
     agent_max_tool_calls: int = Field(default=8, ge=1, le=20)

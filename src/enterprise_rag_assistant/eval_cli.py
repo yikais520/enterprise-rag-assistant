@@ -23,6 +23,7 @@ from enterprise_rag_assistant.corpus_generator import (
     PDF_FILENAME,
 )
 from enterprise_rag_assistant.embeddings import LocalLexicalEmbedder
+from enterprise_rag_assistant.eval_gate import gate_failures, grade_extracts
 from enterprise_rag_assistant.golden_dataset import (
     filter_golden_cases,
     load_golden_dataset,
@@ -42,7 +43,10 @@ from enterprise_rag_assistant.tracking import publish, save_report
 
 
 def build_eval_agent(
-    llm: ToolCallingLLM, warehouse: SQLiteWarehouseExecutor
+    llm: ToolCallingLLM,
+    warehouse: SQLiteWarehouseExecutor,
+    *,
+    account_retry_llm: ToolCallingLLM | None = None,
 ) -> tuple[BoundedEnterpriseAgent, list[DocumentChunk]]:
     """Use the same lexical retrieval and seeded warehouse across experiments."""
     store = InMemoryChunkStore()
@@ -58,6 +62,7 @@ def build_eval_agent(
     )
     agent = BoundedEnterpriseAgent(
         llm=llm,
+        account_retry_llm=account_retry_llm,
         role=Role.ANALYST,
         warehouse=warehouse,
         retriever=retrievers[RetrievalMethod.HYBRID_RERANK],
@@ -71,6 +76,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--case", help="Inspect a single development case, e.g. GOLD-030"
     )
     parser.add_argument("--k", type=int, default=3, choices=range(1, 11))
+    parser.add_argument(
+        "--gate",
+        action="store_true",
+        help="Require full dev recall@3, faithfulness and account checks",
+    )
     parser.add_argument("--json", action="store_true", help="Include all case scores")
     parser.add_argument("--save", action="store_true", help="Save a local run report")
     parser.add_argument("--mlflow", metavar="URI", help="Save and log to MLflow HTTP")
@@ -91,6 +101,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Use Gemini for generation with offline retrieval and SQL fixtures",
     )
     args = parser.parse_args(argv)
+    if args.gate and (args.case is not None or args.k != 3):
+        parser.error("--gate requires all development cases at k=3")
+    if args.gate and args.live_agent and not args.live_judge:
+        parser.error("--gate with a live agent requires --live-judge")
     if args.judge_model and not args.live_judge:
         parser.error("--judge-model requires --live-judge")
     if args.full_snippets and args.live_agent:
@@ -105,6 +119,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("Choose a valid development case ID")
 
     llm: ToolCallingLLM = OfflineRuleAgentLLM(full_snippets=args.full_snippets)
+    account_retry_llm = None
     judge = None
     if args.live_judge or args.live_agent:
         settings = RagSettings()
@@ -125,11 +140,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 base_url=settings.gemini_api_base_url,
                 timeout_seconds=settings.http_timeout_seconds,
             )
+            account_retry_llm = llm.retry_client(settings.account_retry_model)
     scores = []
     grades: list[AnswerGrade] = []
     fallbacks: list[str] = []
     with closing(SQLiteWarehouseExecutor()) as warehouse:
-        agent, chunks = build_eval_agent(llm, warehouse)
+        agent, chunks = build_eval_agent(
+            llm, warehouse, account_retry_llm=account_retry_llm
+        )
         for case in cases:
             # The agent gets only the question. Grading happens after the run.
             response = agent.run(case.query)
@@ -138,11 +156,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 fallbacks.append(case.case_id)
             if judge:
                 grades.append(grade_answer(case, response, judge))
+            elif args.gate:
+                grades.append(grade_extracts(case, response))
 
     summary = summarize_traces(scores)
-    if judge:
+    if judge or args.gate:
         summary.update(summarize_grades(grades))
-    status = 1 if any(g.errors for g in grades) else 0
+    failures = gate_failures(cases, scores, grades, summary) if args.gate else []
+    status = int(bool(failures) or any(g.errors for g in grades))
+    rubric = RUBRIC_VERSION if judge else ("offline-extracts-v1" if args.gate else None)
+    if args.gate:
+        for failure in failures:
+            sys.stderr.write(f"Gate failed | {failure}\n")
     if args.json or args.save or args.mlflow:
         fingerprint = hashlib.sha256(
             "\n".join(c.model_dump_json() for c in cases).encode()
@@ -159,9 +184,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             "dataset": dataset.version,
             "split": "dev",
             "model": llm.model_name,
+            "account_retry_model": account_retry_llm.model_name
+            if account_retry_llm
+            else None,
             "fallback_cases": fallbacks,
             "judge_model": judge.model_name if judge else None,
-            "rubric": RUBRIC_VERSION if judge else None,
+            "rubric": rubric,
+            "gate": {"passed": not failures, "failures": failures}
+            if args.gate
+            else None,
             "grades": [g.model_dump() for g in grades],
             "k": args.k,
             "summary": summary,
@@ -186,6 +217,55 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"Mean evidence recall@{args.k}: {value} "
         f"({summary['retrieval_cases']} applicable questions)\n"
     )
+    if args.gate:
+        if not judge:
+            rate = summary["faithfulness"]
+            formatted = "N/A" if rate is None else f"{rate:.1%}"
+            sys.stdout.write(
+                f"Extractive faithfulness: {formatted} "
+                f"({summary['checkable_answers']} checkable answers)\n"
+            )
+        sys.stdout.write(f"Evaluation gate: {'FAIL' if failures else 'PASS'}\n")
+    if summary["account_retries"]:
+        sys.stdout.write(
+            f"Account retries completed: {summary['account_retries_completed']}/"
+            f"{summary['account_retries']}\n"
+        )
+    if summary["account_scope_cases"]:
+        sys.stdout.write(
+            f"Account scope checks: {summary['account_scope_passes']}/"
+            f"{summary['account_scope_cases']}\n"
+        )
+    if args.case:
+        stages = " | ".join(
+            f"{name} {ms:.3f}" for name, ms in response.stage_ms.items()
+        )
+        sys.stdout.write(
+            f"Agent time (ms) | {stages} | total {response.total_latency_ms:.3f}\n"
+        )
+    else:
+        sys.stdout.write(
+            f"Agent time (ms) | p50 {summary['agent_p50_ms']:.3f} "
+            f"| p95 {summary['agent_p95_ms']:.3f}\n"
+        )
+    if args.case and response.usage is not None:
+        sys.stdout.write(response.usage.describe() + "\n")
+    else:
+        cost = summary["mean_agent_cost_usd"]
+        price = "unknown" if cost is None else f"${cost:.8f}"
+        sys.stdout.write(
+            f"Estimated agent cost/query {price} "
+            f"({summary['priced_cases']}/{len(scores)} priced)\n"
+        )
+        if args.live_agent:
+            cached = summary["cached_input_tokens"]
+            count_label = "unknown" if cached is None else str(cached)
+            savings = summary["estimated_cache_savings_usd"]
+            saved = "unknown" if savings is None else f"${savings:.8f}"
+            sys.stdout.write(
+                f"Run total | cached input tokens {count_label}"
+                f" | estimated cache savings {saved}\n"
+            )
     if summary["policy_phrases"]:
         sys.stdout.write(
             f"Policy phrases: {summary['policy_phrases']} expected, "

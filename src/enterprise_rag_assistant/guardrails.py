@@ -3,16 +3,21 @@
 import json
 import logging
 import re
+import time
 import unicodedata
+from collections import OrderedDict
 from datetime import UTC, datetime
 from enum import StrEnum
+from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 from enterprise_rag_assistant.corpus_generator import MARKDOWN_FILENAME, PDF_FILENAME
 from enterprise_rag_assistant.models import (
     RetrievalResponse,
+    RetrievedChunk,
     SearchFilters,
     SearchQuery,
+    compute_content_hash,
 )
 
 if TYPE_CHECKING:
@@ -123,8 +128,46 @@ def clean_payload(value: Any) -> Any:
     return value
 
 
+class PolicyCache:
+    """Bounded exact matches for a single, immutable retrieval index."""
+
+    def __init__(self, retriever: Retriever, capacity: int = 128) -> None:
+        if capacity < 1:
+            raise ValueError("Cache capacity must be positive")
+        self.retriever = retriever
+        self._capacity = capacity
+        self._lock = Lock()
+        self._entries: OrderedDict[
+            tuple[Role, str], tuple[tuple[RetrievedChunk, ...], int]
+        ] = OrderedDict()
+
+    def get(
+        self, key: tuple[Role, str]
+    ) -> tuple[tuple[RetrievedChunk, ...], int] | None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                self._entries.move_to_end(key)
+            return entry
+
+    def put(self, key: tuple[Role, str], response: RetrievalResponse) -> None:
+        # Keep screened evidence only. The original query and timings stay out.
+        with self._lock:
+            self._entries[key] = (
+                response.results,
+                response.total_candidates_considered,
+            )
+            self._entries.move_to_end(key)
+            if len(self._entries) > self._capacity:
+                self._entries.popitem(last=False)
+
+
 def guarded_search(
-    retriever: Retriever, query: SearchQuery, role: Role
+    retriever: Retriever,
+    query: SearchQuery,
+    role: Role,
+    *,
+    cache: PolicyCache | None = None,
 ) -> RetrievalResponse:
     """Constrain both retrieval branches before ranking, then screen evidence."""
     try:
@@ -135,7 +178,24 @@ def guarded_search(
             )
         text = screen(query.text)
         scoped = query.model_copy(update={"text": text, "filters": filters})
-        response = retriever.retrieve(scoped)
+        cached = None
+        if cache is not None:
+            if cache.retriever is not retriever:
+                raise ValueError("Policy cache belongs to another index")
+            started = time.perf_counter()
+            key = (role, compute_content_hash(scoped.model_dump_json()))
+            cached = cache.get(key)
+            role.audit("policy_cache", "miss" if cached is None else "hit")
+        if cached is None:
+            response = retriever.retrieve(scoped)
+        else:
+            response = RetrievalResponse(
+                query=text,
+                method=retriever.method,
+                results=cached[0],
+                total_candidates_considered=cached[1],
+                latency_ms=(time.perf_counter() - started) * 1000,
+            )
         results = []
         redacted = text != query.text
         for hit in response.results:
@@ -159,4 +219,7 @@ def guarded_search(
         role.audit("retrieval", "error")
         raise
     role.audit("retrieval", "redact" if redacted else "allow")
-    return response.model_copy(update={"query": text, "results": tuple(results)})
+    screened = response.model_copy(update={"query": text, "results": tuple(results)})
+    if cache is not None and cached is None and screened.results:
+        cache.put(key, screened)
+    return screened

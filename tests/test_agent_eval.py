@@ -53,6 +53,27 @@ def test_tool_selection_and_execution_are_separate() -> None:
     assert score.tool_set_exact
     assert score.failed_tools == ("search_policy_docs",)
     assert score.recall_at_k == 0.0
+    assert score.account_scope_ok is None
+
+
+def test_account_score_checks_the_executed_query_even_if_the_tool_succeeded():
+    case = dev_case("GOLD-029")
+    assert score_trace(case, response_for(case), []).account_scope_ok is False
+    for account, expected in (("ACCT-1001", True), ("ACCT-1002", False)):
+        result = ToolExecutionResult(
+            call_id="test",
+            tool_name="query_warehouse_sql",
+            ok=True,
+            output={
+                "executed_sql": (
+                    "SELECT account_id FROM scored_accounts "
+                    f"WHERE account_id = '{account}'"
+                ),
+                "rows": [],
+            },
+        )
+        score = score_trace(case, response_for(case, result), [])
+        assert score.account_scope_ok is expected
 
 
 def test_recall_counts_distinct_evidence_with_a_fixed_budget() -> None:
@@ -92,6 +113,19 @@ def test_no_evidence_expected_does_not_inflate_or_lower_recall() -> None:
     assert missed.missing_tools == ("search_policy_docs",)
 
 
+def test_agent_percentiles_use_nearest_rank_including_single_cases() -> None:
+    case = dev_case("GOLD-017")
+    score = score_trace(case, response_for(case), [])
+    scores = [
+        score.model_copy(update={"total_latency_ms": float(i)})
+        for i in range(38, 0, -1)
+    ]
+    summary = summarize_traces(scores)
+    assert summary["agent_p50_ms"] == 19
+    assert summary["agent_p95_ms"] == 37
+    assert summarize_traces(scores[:1])["agent_p95_ms"] == 38
+
+
 def test_cli_runs_only_dev(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["--json"]) == 0
     report = json.loads(capsys.readouterr().out)
@@ -99,6 +133,12 @@ def test_cli_runs_only_dev(capsys: pytest.CaptureFixture[str]) -> None:
     assert {s["case_id"] for s in report["scores"]} == expected
     assert report["summary"]["cases"] == len(expected)
     assert report["summary"]["retrieval_cases"] == 19
+    times = sorted(s["total_latency_ms"] for s in report["scores"])
+    assert report["summary"]["agent_p95_ms"] == times[-2]
+    for score in report["scores"]:
+        assert sum(score["stage_ms"].values()) == pytest.approx(
+            score["total_latency_ms"]
+        )
 
 
 def test_cli_rejects_holdout() -> None:

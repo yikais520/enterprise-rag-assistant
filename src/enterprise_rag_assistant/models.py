@@ -15,6 +15,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from enterprise_rag_assistant.usage import QueryUsage
+
 
 class ElementType(StrEnum):
     """Structural role of a parsed block inside a document."""
@@ -403,6 +405,7 @@ class ToolExecutionResult(BaseModel):
     ok: bool
     output: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
+    denial_reason: str | None = None
     latency_ms: float = Field(default=0.0, ge=0.0)
 
 
@@ -451,6 +454,7 @@ class AgentResponse(BaseModel):
     answer: str = Field(..., min_length=1)
     stop_reason: AgentStopReason
     fallback_used: bool = False
+    account_retry_used: bool = False
     iterations: int = Field(..., ge=0)
     tool_calls_count: int = Field(..., ge=0)
     citations: tuple[str, ...] = ()
@@ -458,6 +462,8 @@ class AgentResponse(BaseModel):
     trace: tuple[AgentStepTrace, ...] = ()
     model_name: str = Field(..., min_length=1)
     total_latency_ms: float = Field(default=0.0, ge=0.0)
+    stage_ms: dict[str, float] = Field(default_factory=dict)
+    usage: QueryUsage | None = None
 
 
 # ---------------------------------------------------------------------------

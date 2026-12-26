@@ -45,6 +45,7 @@ def log_run(report: dict[str, Any], uri: str) -> str:
         "dataset",
         "split",
         "model",
+        "account_retry_model",
         "judge_model",
         "rubric",
         "k",
